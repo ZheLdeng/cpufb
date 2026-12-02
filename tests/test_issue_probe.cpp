@@ -132,6 +132,29 @@ void test_search_ignores_noise_within_tolerance()
         "interval spans the plateau under noise");
 }
 
+void test_search_keeps_a_higher_value_found_by_the_bisection()
+{
+    // Not quite unimodal: a narrow spike at x = 0.25 (1:3) that the golden
+    // section never visits (its brackets close in on 1:1), sitting on a
+    // curve whose bracket maximum is 5.0 at 0.5.  The left bisection samples
+    // 1:3 while looking for the 97% edge and finds 5.3; the reported maximum
+    // must be that value and the interval must be read against it (it then
+    // holds only the spike).
+    const std::vector<double> x = candidate_fractions();
+    auto evaluate = [&](size_t i) {
+        if (std::fabs(x[i] - 0.25) < 1e-9) return 5.3;
+        return model_ipc(x[i], 4.0, 3.0, 5.0, 0.5, 0.4);
+    };
+    const IssueSearchResult result =
+        search_unimodal_maximum(x.size(), evaluate, 0.01, 0.03);
+    check(std::fabs(result.value - 5.3) < 1e-9,
+        "the maximum is the largest value run, found by the bisection; got " +
+            std::to_string(result.value));
+    check(std::fabs(x[result.best] - 0.25) < 1e-9, "best is the spike");
+    check(result.low == result.best && result.high == result.best,
+        "the 97% interval is read against the new maximum");
+}
+
 void test_verdicts()
 {
     check(classify_joint_ceiling(4.0, 4.0, 4.05).sharing == ISSUE_SHARED,
@@ -175,6 +198,7 @@ int main()
     test_search_handles_endpoint_maximum();
     test_search_reports_a_pure_endpoint_maximum();
     test_search_ignores_noise_within_tolerance();
+    test_search_keeps_a_higher_value_found_by_the_bisection();
     test_verdicts();
     test_proportional_mix();
     if (failures == 0) std::printf("issue probe analysis: all tests passed\n");

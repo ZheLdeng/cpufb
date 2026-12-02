@@ -278,44 +278,58 @@ IssueSearchResult search_unimodal_maximum(size_t count,
     }
     for (size_t i = low; i <= high; ++i) get(i);
 
-    result.best = 0;
-    result.value = -std::numeric_limits<double>::infinity();
-    for (size_t i = 0; i < count; ++i)
-        if (known[i] && value[i] > result.value) {
-            result.value = value[i];
-            result.best = i;
+    // The reported maximum is the largest value among every candidate that
+    // was run, including those the interval bisections below sample; when a
+    // bisection finds a larger one (noise, or a curve that is not quite
+    // unimodal) the threshold moves and the interval is searched again, so
+    // the result is self-consistent: no measured candidate exceeds `value`,
+    // and [low, high] is read against that value.
+    auto take_best = [&]() {
+        result.best = 0;
+        result.value = -std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < count; ++i)
+            if (known[i] && value[i] > result.value) {
+                result.value = value[i];
+                result.best = i;
+            }
+    };
+    take_best();
+    for (;;) {
+        const double best_before = result.value;
+        // The near-optimal interval: T is non-decreasing up to the maximum
+        // and non-increasing after it, so each boundary is a bisection.
+        const double threshold = result.value * (1.0 - epsilon);
+        size_t left = 0;
+        if (get(0) < threshold) {
+            size_t l = 0, r = result.best; // f(l) < threshold <= f(r)
+            while (r - l > 1) {
+                const size_t m = (l + r) / 2;
+                if (get(m) >= threshold)
+                    r = m;
+                else
+                    l = m;
+            }
+            left = r;
         }
-
-    // The near-optimal interval: T is non-decreasing up to the maximum and
-    // non-increasing after it, so each boundary is a bisection.
-    const double threshold = result.value * (1.0 - epsilon);
-    size_t left = 0;
-    if (get(0) < threshold) {
-        size_t l = 0, r = result.best; // f(l) < threshold <= f(r)
-        while (r - l > 1) {
-            const size_t m = (l + r) / 2;
-            if (get(m) >= threshold)
-                r = m;
-            else
-                l = m;
+        size_t right = count - 1;
+        if (get(count - 1) < threshold) {
+            size_t l = result.best, r = count - 1; // f(l) >= threshold > f(r)
+            while (r - l > 1) {
+                const size_t m = (l + r) / 2;
+                if (get(m) >= threshold)
+                    l = m;
+                else
+                    r = m;
+            }
+            right = l;
         }
-        left = r;
+        result.low = left;
+        result.high = right;
+        take_best();
+        if (result.value <= best_before) return result;
+        // Every pass that repeats evaluates at least one new candidate (the
+        // new maximum was found by this pass), so this terminates.
     }
-    size_t right = count - 1;
-    if (get(count - 1) < threshold) {
-        size_t l = result.best, r = count - 1; // f(l) >= threshold > f(r)
-        while (r - l > 1) {
-            const size_t m = (l + r) / 2;
-            if (get(m) >= threshold)
-                l = m;
-            else
-                r = m;
-        }
-        right = l;
-    }
-    result.low = left;
-    result.high = right;
-    return result;
 }
 
 IssueVerdict classify_joint_ceiling(double peak_a, double peak_b, double joint)

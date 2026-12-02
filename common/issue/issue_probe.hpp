@@ -80,9 +80,9 @@ struct IssueProbeInput
 
 struct IssueSearchResult
 {
-    size_t best;    // candidate with the largest value
-    double value;   // that value
-    size_t low;     // first candidate with value >= (1 - epsilon) * best
+    size_t best;    // the evaluated candidate with the largest value
+    double value;   // that value: the largest observed, not a proven optimum
+    size_t low;     // first candidate with value >= (1 - epsilon) * value
     size_t high;    // last such candidate
     int evaluations;
 };
@@ -91,7 +91,11 @@ struct IssueSearchResult
 // the mixing fraction.  evaluate(i) is called at most once per candidate;
 // two values within `tolerance` of each other count as equal, which keeps
 // measurement noise from steering the search.  The interval [low, high]
-// holds every candidate within `epsilon` of the maximum.
+// is read against the largest value observed over every candidate that was
+// run, the interval bisections included: if a bisection sample exceeds the
+// bracket's maximum, the maximum moves and the interval is redone.  With a
+// function that is not unimodal the result is still the best of what was
+// sampled, not a guarantee about the candidates never run.
 IssueSearchResult search_unimodal_maximum(size_t count,
     const std::function<double(size_t)> &evaluate, double tolerance,
     double epsilon);

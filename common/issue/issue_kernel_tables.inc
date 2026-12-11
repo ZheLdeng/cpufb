@@ -41,7 +41,7 @@ namespace {
 const cpufb::IssueClass kIssueClasses[] = {
 #define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature)        \
     {#name, instruction, unit, ISSUE_BANK_##bank, ISSUE_MODE_##mode, feature,  \
-        issue_##name##_pure_h, issue_##name##_pure_f},
+        issue_##name##_pure_h, issue_##name##_pure_f, attr},
 #define ISSUE_PAIR(A, B, label)
 #define ISSUE_TRIPLE(A, B, C, label)
 #include "issue_classes.def"
@@ -95,6 +95,12 @@ const cpufb::IssueProbeInput &cpufb::issue_probe_input()
     static const IssueProbeInput input = {kIssueClasses,
         sizeof(kIssueClasses) / sizeof(kIssueClasses[0]), kIssueMixes,
         sizeof(kIssueMixes) / sizeof(kIssueMixes[0]), ISSUE_PURE_BODY,
-        issue_feature_available};
+        issue_feature_available,
+#ifdef ISSUE_JIT_SPEC
+        &ISSUE_JIT_SPEC
+#else
+        nullptr
+#endif
+    };
     return input;
 }

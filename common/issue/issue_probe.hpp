@@ -31,6 +31,25 @@
 // the classes share the core: T* ~ max(P_A, P_B) means one shared set of
 // issue ports, T* ~ P_A + P_B means independent ones, and anything between is
 // a shared budget of P_A + P_B - T* instructions per cycle.
+//
+// Where the mixed kernels can be assembled at run time (ARM64, see
+// issue_jit.hpp), a mix of two or three classes is measured in two steps over
+// integer patterns c, c_i instructions of class i per pattern, of any size:
+//
+// First step, the ceiling W.  From the pattern c_i = round(P_i) that joins
+// every class at its own peak, move one instruction at a time (c_i +/- 1) to
+// the fastest neighbour while it gains more than the noise tolerance, inside
+// the box 1 <= c_i <= ceil(P_i): a class cannot issue more than its peak per
+// cycle.  W is the highest total IPC run.
+//
+// Second step, the map.  A pattern with shares x_i = c_i / sum(c) reaches a
+// total t only if x_i * t <= P_i for every class.  Every pattern of the box
+// that passes this at t = W - 0.5 is run (patterns run before are reused) and
+// reported in two bands: within the noise tolerance of W, and within 0.5 IPC
+// of it.  The test is necessary, not sufficient; the bands come from
+// measurements only, a pattern above W raises W, and no unimodality is
+// assumed.  Without run-time assembly the same steps use the patterns of the
+// assembled grid only.
 
 namespace cpufb {
 
@@ -46,6 +65,20 @@ struct IssueClass
     const char *feature;     // runtime feature token, "" when always present
     IssueKernelFn pure_half; // rotating over half of the class's registers
     IssueKernelFn pure_full; // rotating over all of them
+    int attr;                // architecture attribute (ARM64: SVE set-up)
+};
+
+// What run-time assembly needs from the architecture: for every class, in
+// the order of IssueProbeInput::classes, one encoded instruction for each
+// chain index 0..31 of its bank (as the assembler emits it into the
+// kernels), and kernels with an empty body whose entry and exit wrap a
+// run-time body.  nullptr where the architecture has none.
+struct IssueJitSpec
+{
+    const uint32_t *const *encodings;
+    IssueKernelFn tpl_normal;     // normal mode, no SVE set-up
+    IssueKernelFn tpl_normal_sve; // normal mode with predicates and zeroed Z
+    IssueKernelFn tpl_streaming;  // streaming mode
 };
 
 struct IssueMixKernel
@@ -72,6 +105,7 @@ struct IssueProbeInput
     size_t mix_count;
     int pure_body; // ISSUE_PURE_BODY
     bool (*feature_available)(const char *feature);
+    const IssueJitSpec *jit; // run-time assembly, nullptr when unavailable
 };
 
 // ---------------------------------------------------------------------------
@@ -118,6 +152,58 @@ std::string describe_issue_verdict(const IssueVerdict &verdict);
 std::vector<size_t> nearest_proportional_mixes(
     const std::vector<std::vector<int>> &counts,
     const std::vector<double> &peaks, size_t take);
+
+// Counts divided by their greatest common divisor: 2:2 and 1:1 are one
+// pattern.
+std::vector<int> issue_reduce_counts(const std::vector<int> &counts);
+
+// The search box and start from the peaks: box[i] = ceil(P_i (1 - noise)),
+// at least 1 and cut to `capacity` (*truncated set when cut); the start is
+// c_i = round(P_i) inside the box.
+std::vector<int> issue_peak_pattern(const std::vector<double> &peaks,
+    int capacity, double noise, std::vector<int> *box, bool *truncated);
+
+// Every reduced pattern of the box (each count 1 .. box[i], gcd 1).
+std::vector<std::vector<int>> issue_box_patterns(const std::vector<int> &box);
+
+struct IssueBoxResult
+{
+    std::vector<int> best; // reduced counts of the pattern with the largest value
+    double value;          // that value
+    int evaluations;       // distinct patterns run
+};
+
+// First step: from `start`, steepest ascent over c_i +/- 1 inside the box,
+// a move taken only when it gains more than `tolerance`.  evaluate()
+// receives reduced counts, is called at most once per pattern, and returns a
+// value <= 0 for a pattern that cannot run.  The result is the best pattern
+// run, not a guarantee about the others.
+IssueBoxResult search_box_maximum(const std::vector<int> &start,
+    const std::vector<int> &box,
+    const std::function<double(const std::vector<int> &)> &evaluate,
+    double tolerance);
+
+// Whether a pattern with these shares can reach a total IPC of `target`:
+// shares[i] * target <= peaks[i] * (1 + slack) for every class.
+bool issue_mix_feasible(const std::vector<double> &shares,
+    const std::vector<double> &peaks, double target, double slack);
+
+struct IssueBands
+{
+    double ceiling;                 // W: the largest value run
+    size_t best;                    // the candidate that reached it
+    std::vector<size_t> at_ceiling; // value >= (1 - noise) * W
+    std::vector<size_t> near;       // value >= W - margin (at_ceiling too)
+};
+
+// Second step: values[i] < 0 marks a candidate not run.  Every such candidate
+// that is feasible at `ceiling` - margin is run, and the bands are read from
+// the values; a value above `ceiling` raises W, and the stricter test at the
+// new W - margin only removes candidates that were run.
+IssueBands map_mix_ratios(const std::vector<std::vector<double>> &shares,
+    const std::vector<double> &peaks, std::vector<double> &values,
+    const std::function<double(size_t)> &evaluate, double ceiling,
+    double noise, double margin, double slack);
 
 // Fraction of class A in a pattern of a A's and b B's.
 inline double issue_mix_fraction(int a, int b)

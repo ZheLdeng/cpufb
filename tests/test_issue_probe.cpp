@@ -1,14 +1,20 @@
-// Unit tests for the issue-probe analysis: the unimodal search, the
-// near-optimal interval, the sharing verdict and the proportional-mix choice.
+// Unit tests for the issue-probe analysis: the sharing verdict, the two
+// steps of a mix (the box search of the ceiling and the map of the patterns
+// near it), and the run-time assembly of mixed kernels.
 // No hardware is involved; the "measurements" are synthetic curves built from
 // the resource model the probe assumes.
 
+#include "issue/issue_jit.hpp"
+#include "issue/issue_layout.h"
 #include "issue/issue_probe.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -25,136 +31,6 @@ void check(bool condition, const std::string &what)
     std::fprintf(stderr, "FAIL: %s\n", what.c_str());
 }
 
-// The 21 Farey fractions of order 8 plus the two pure endpoints, sorted.
-std::vector<double> candidate_fractions()
-{
-    const int grid[][2] = {{1, 7}, {1, 6}, {1, 5}, {1, 4}, {1, 3}, {2, 5},
-        {1, 2}, {3, 5}, {2, 3}, {3, 4}, {1, 1}, {4, 3}, {3, 2}, {5, 3}, {2, 1},
-        {5, 2}, {3, 1}, {4, 1}, {5, 1}, {6, 1}, {7, 1}};
-    std::vector<double> x;
-    x.push_back(0.0);
-    for (const auto &ab : grid) x.push_back(issue_mix_fraction(ab[0], ab[1]));
-    x.push_back(1.0);
-    for (size_t i = 1; i < x.size(); ++i) check(x[i] > x[i - 1], "grid sorted");
-    return x;
-}
-
-// Total IPC of a mix with fraction x of class A under a piecewise-linear
-// resource model, with an extra "peak" penalty that makes the joint ceiling
-// a true maximum rather than a plateau: the probe must find the single best
-// ratio, not the whole flat range.
-double model_ipc(double x, double peak_a, double peak_b, double joint,
-    double best_x, double droop)
-{
-    const double per_group = std::max(std::max(x / peak_a, (1.0 - x) / peak_b),
-        (1.0 + droop * std::fabs(x - best_x)) / joint);
-    return 1.0 / per_group;
-}
-
-void test_search_finds_the_peak()
-{
-    const std::vector<double> x = candidate_fractions();
-    // Neoverse V3-like: 4 FMLA, 3 loads, five instructions per cycle at
-    // best, and the best ratio is 4:3 (x = 0.571), with 2% droop per 0.1.
-    const double best_x = 4.0 / 7.0;
-    int evaluations = 0;
-    auto evaluate = [&](size_t i) {
-        ++evaluations;
-        return model_ipc(x[i], 4.0, 3.0, 5.0, best_x, 0.2);
-    };
-    const IssueSearchResult result =
-        search_unimodal_maximum(x.size(), evaluate, 0.002, 0.03);
-    check(std::fabs(x[result.best] - best_x) < 1e-9,
-        "search lands on 4:3, got x=" + std::to_string(x[result.best]));
-    check(std::fabs(result.value - 5.0) < 1e-9, "search reports the joint ceiling");
-    // Golden section needs about seven runs for the maximum; the two
-    // bisections for the interval add a few more.  Well under the grid.
-    check(result.evaluations <= 18,
-        "search uses at most 18 of 23 candidates, used " +
-            std::to_string(result.evaluations));
-    // The 97% interval: T >= 4.85 requires droop * |x - best| <= ~0.03,
-    // i.e. |x - 4/7| <= 0.155 with the corner constraints inside it.
-    check(x[result.low] >= 0.41 && x[result.low] <= 0.45,
-        "interval low end near x=0.43, got " + std::to_string(x[result.low]));
-    check(x[result.high] >= 0.70 && x[result.high] <= 0.75,
-        "interval high end near x=0.71, got " + std::to_string(x[result.high]));
-}
-
-void test_search_reports_a_pure_endpoint_maximum()
-{
-    // Kunpeng 920F, FMOPA against streaming FMLA: every mix is slower than
-    // the pure FMLA stream, and the curve dips next to that endpoint before
-    // rising again towards 1:2, so the endpoint must be a candidate in its
-    // own right and not only reached through the bracket.
-    const std::vector<double> x = candidate_fractions();
-    auto evaluate = [&](size_t i) {
-        if (x[i] == 0.0) return 2.0;
-        if (x[i] == 1.0) return 0.5;
-        return 1.5 - 0.6 * std::fabs(x[i] - 1.0 / 3.0);
-    };
-    const IssueSearchResult result =
-        search_unimodal_maximum(x.size(), evaluate, 0.01, 0.03);
-    check(result.best == 0 && std::fabs(result.value - 2.0) < 1e-9,
-        "pure endpoint is the reported maximum");
-}
-
-void test_search_handles_endpoint_maximum()
-{
-    // Shared ports: mixing never beats the pure faster class, so the maximum
-    // sits at x = 1 (pure A) and the interval reaches it.
-    const std::vector<double> x = candidate_fractions();
-    auto evaluate = [&](size_t i) {
-        return model_ipc(x[i], 4.0, 2.0, 4.0, 1.0, 0.0);
-    };
-    const IssueSearchResult result =
-        search_unimodal_maximum(x.size(), evaluate, 0.01, 0.03);
-    check(result.best == x.size() - 1 || std::fabs(result.value - 4.0) < 1e-9,
-        "endpoint maximum found");
-    check(result.high == x.size() - 1, "interval includes the pure endpoint");
-}
-
-void test_search_ignores_noise_within_tolerance()
-{
-    // A flat plateau with +-0.5% noise: every plateau point is within the
-    // tolerance, so the search must still return a plateau point and the
-    // interval must cover the plateau, whatever the noise pattern.
-    const std::vector<double> x = candidate_fractions();
-    auto evaluate = [&](size_t i) {
-        const double base = model_ipc(x[i], 4.0, 3.0, 5.0, 0.5, 0.0);
-        // int before the subtraction: size_t would wrap below zero.
-        const double noise = (static_cast<int>((i * 7919) % 11) - 5) * 0.001;
-        return base * (1.0 + noise);
-    };
-    const IssueSearchResult result =
-        search_unimodal_maximum(x.size(), evaluate, 0.01, 0.03);
-    check(result.value > 4.95, "plateau value found under noise");
-    check(x[result.low] <= 0.45 && x[result.high] >= 0.70,
-        "interval spans the plateau under noise");
-}
-
-void test_search_keeps_a_higher_value_found_by_the_bisection()
-{
-    // Not quite unimodal: a narrow spike at x = 0.25 (1:3) that the golden
-    // section never visits (its brackets close in on 1:1), sitting on a
-    // curve whose bracket maximum is 5.0 at 0.5.  The left bisection samples
-    // 1:3 while looking for the 97% edge and finds 5.3; the reported maximum
-    // must be that value and the interval must be read against it (it then
-    // holds only the spike).
-    const std::vector<double> x = candidate_fractions();
-    auto evaluate = [&](size_t i) {
-        if (std::fabs(x[i] - 0.25) < 1e-9) return 5.3;
-        return model_ipc(x[i], 4.0, 3.0, 5.0, 0.5, 0.4);
-    };
-    const IssueSearchResult result =
-        search_unimodal_maximum(x.size(), evaluate, 0.01, 0.03);
-    check(std::fabs(result.value - 5.3) < 1e-9,
-        "the maximum is the largest value run, found by the bisection; got " +
-            std::to_string(result.value));
-    check(std::fabs(x[result.best] - 0.25) < 1e-9, "best is the spike");
-    check(result.low == result.best && result.high == result.best,
-        "the 97% interval is read against the new maximum");
-}
-
 void test_verdicts()
 {
     check(classify_joint_ceiling(4.0, 4.0, 4.05).sharing == ISSUE_SHARED,
@@ -168,39 +44,182 @@ void test_verdicts()
     check(!describe_issue_verdict(partial).empty(), "verdict has text");
 }
 
-void test_proportional_mix()
+void test_box_and_start()
 {
-    // ALU 4, FSU 4, LSU 3 wants shares 4:4:3 of 11.  1:1:1 and 2:2:2 are the
-    // same mix and count once; 2:2:1 is the next nearest; 1:1:4 is far.
-    std::vector<std::vector<int>> counts;
-    const int grid[][3] = {{1, 1, 1}, {2, 1, 1}, {1, 1, 4}, {2, 2, 1},
-        {2, 2, 2}, {3, 2, 1}};
-    for (const auto &c : grid) counts.push_back({c[0], c[1], c[2]});
-    const std::vector<size_t> picks =
-        nearest_proportional_mixes(counts, {4.0, 4.0, 3.0}, 2);
-    check(picks.size() == 2, "two picks");
-    bool has_equal = false, has_221 = false, has_114 = false;
-    for (size_t p : picks) {
-        has_equal |= counts[p] == std::vector<int>{1, 1, 1} ||
-            counts[p] == std::vector<int>{2, 2, 2};
-        has_221 |= counts[p] == std::vector<int>{2, 2, 1};
-        has_114 |= counts[p] == std::vector<int>{1, 1, 4};
+    std::vector<int> box;
+    bool cut = false;
+    std::vector<int> start = issue_peak_pattern({4.0, 3.0}, 16, 0.01, &box, &cut);
+    check(start == std::vector<int>({4, 3}) && box == std::vector<int>({4, 3}) && !cut,
+        "peaks 4 and 3: start 4:3 in a 4x3 box");
+    start = issue_peak_pattern({4.30, 3.999, 3.03}, 16, 0.01, &box, &cut);
+    check(box == std::vector<int>({5, 4, 3}) && start == std::vector<int>({4, 4, 3}),
+        "box rounds up past the noise only");
+    issue_peak_pattern({20.0, 1.0}, 16, 0.01, &box, &cut);
+    check(cut && box[0] == 16, "a peak above the capacity is cut and reported");
+    check(issue_reduce_counts({4, 2}) == std::vector<int>({2, 1}), "4:2 is 2:1");
+    check(issue_box_patterns({4, 3}).size() == 9, "the 4x3 box holds nine patterns");
+    check(issue_box_patterns({2, 2, 2}).size() == 7, "the 2x2x2 box holds seven");
+}
+
+void test_feasibility()
+{
+    check(issue_mix_feasible({0.4, 0.6}, {4.0, 3.0}, 5.0, 0.01), "2:3 can reach 5");
+    check(!issue_mix_feasible({0.2, 0.8}, {4.0, 3.0}, 5.0, 0.01), "1:4 cannot");
+}
+
+// SVE fmla:ld1w on an AWS Graviton 4 core, medians of ten runs: the example
+// of the paper, from start to bands.
+void test_pair_replays_a_neoverse_v2()
+{
+    const std::map<std::vector<int>, double> ipc = {{{1, 1}, 4.9245},
+        {{1, 2}, 4.5001}, {{1, 3}, 4.0001}, {{2, 1}, 4.9747}, {{2, 3}, 5.0002},
+        {{3, 1}, 4.9979}, {{3, 2}, 5.0000}, {{4, 1}, 4.9992}, {{4, 3}, 4.9897}};
+    const std::vector<double> peaks = {4.0, 3.0};
+    std::vector<int> box;
+    const std::vector<int> start = issue_peak_pattern(peaks, 16, 0.01, &box, nullptr);
+    std::map<std::vector<int>, double> run;
+    auto measured = [&](const std::vector<int> &c) {
+        check(!run.count(c), "pattern run twice");
+        return run[c] = ipc.at(c);
+    };
+    const IssueBoxResult first = search_box_maximum(start, box, measured, 0.01);
+    check(first.best == std::vector<int>({4, 3}) && first.evaluations == 3,
+        "step one stays at 4:3 after three patterns");
+    const std::vector<std::vector<int>> patterns = issue_box_patterns(box);
+    std::vector<std::vector<double>> shares;
+    std::vector<double> values;
+    for (const std::vector<int> &c : patterns) {
+        shares.push_back({c[0] / double(c[0] + c[1]), c[1] / double(c[0] + c[1])});
+        values.push_back(run.count(c) ? run[c] : -1.0);
     }
-    check(has_equal && has_221, "the equal mix and 2:2:1 nearest to 4:4:3");
-    check(!has_114, "1:1:4 not chosen");
+    const IssueBands bands = map_mix_ratios(shares, peaks, values,
+        [&](size_t i) { return measured(patterns[i]); }, first.value, 0.01, 0.5, 0.01);
+    check(std::fabs(bands.ceiling - 5.0002) < 1e-12 &&
+            patterns[bands.best] == std::vector<int>({2, 3}),
+        "step two raises the ceiling to 2:3 at 5.00");
+    check(run.size() == 8 && !run.count({1, 3}), "eight of nine run, 1:3 screened out");
+    std::vector<std::vector<int>> at;
+    for (size_t i : bands.at_ceiling) at.push_back(patterns[i]);
+    std::sort(at.begin(), at.end());
+    check(at == std::vector<std::vector<int>>({{2, 1}, {2, 3}, {3, 1}, {3, 2},
+                    {4, 1}, {4, 3}}),
+        "six patterns within 1% of the ceiling");
+    check(bands.near.size() == 7, "1:1 within 0.5, 1:2 just outside");
+}
+
+// Three classes: every class at most its peak, the stream at most `width`,
+// and patterns longer than four instructions 1 IPC slower.  The climb from
+// the peak pattern ends on the long patterns; step two finds the short ones.
+void test_triple_against_brute_force()
+{
+    const std::vector<double> peaks = {4.3, 4.0, 3.0};
+    auto model = [&](const std::vector<int> &c) {
+        int n = 0;
+        for (int v : c) n += v;
+        double t = 7.4;
+        for (size_t i = 0; i < c.size(); ++i) t = std::min(t, peaks[i] * n / c[i]);
+        return n > 4 ? t - 1.0 : t;
+    };
+    std::vector<int> box;
+    const std::vector<int> start = issue_peak_pattern(peaks, 16, 0.01, &box, nullptr);
+    const IssueBoxResult first = search_box_maximum(start, box, model, 0.01);
+    const std::vector<std::vector<int>> patterns = issue_box_patterns(box);
+    std::vector<std::vector<double>> shares;
+    std::vector<double> values;
+    for (const std::vector<int> &c : patterns) {
+        const double n = c[0] + c[1] + c[2];
+        shares.push_back({c[0] / n, c[1] / n, c[2] / n});
+        values.push_back(-1.0);
+    }
+    const IssueBands bands = map_mix_ratios(shares, peaks, values,
+        [&](size_t i) { return model(patterns[i]); }, first.value, 0.01, 0.5, 0.01);
+    double best = 0.0;
+    for (const std::vector<int> &c : patterns) best = std::max(best, model(c));
+    check(first.value < best, "the climb alone stops below the ceiling");
+    check(std::fabs(bands.ceiling - best) < 1e-12, "step two finds the ceiling");
+    std::vector<size_t> at;
+    for (size_t i = 0; i < patterns.size(); ++i)
+        if (model(patterns[i]) >= 0.99 * best) at.push_back(i);
+    check(bands.at_ceiling == at, "every pattern at the ceiling reported");
+}
+
+// Run-time assembly, the parts that need no kernels: register partition,
+// pattern order, blocks, loop control.
+void test_jit_layout()
+{
+    const int VEC = 1, GPR = 0, ZA64 = 3;
+    auto slots = issue_jit_partition({VEC, VEC}, {2, 3});
+    check(slots[1] == std::make_pair(8, 16) && slots[0] == std::make_pair(24, 8),
+        "pair: the class with more instructions takes v8-v23");
+    slots = issue_jit_partition({VEC, VEC}, {3, 3});
+    check(slots[0] == std::make_pair(8, 16), "a tie goes to the first class");
+    slots = issue_jit_partition({GPR, VEC, VEC}, {2, 1, 1});
+    check(slots[0] == std::make_pair(0, 16) && slots[1] == std::make_pair(8, 16) &&
+            slots[2] == std::make_pair(24, 8),
+        "triple with two vector classes splits them");
+    slots = issue_jit_partition({VEC, VEC, VEC}, {1, 1, 1});
+    check(slots[2] == std::make_pair(24, 8), "three vector classes take 8 each");
+    slots = issue_jit_partition({ZA64, VEC}, {1, 1});
+    check(slots[0] == std::make_pair(0, 8) && slots[1] == std::make_pair(8, 16),
+        "ZA64 and one vector class keep their defaults");
+
+    // Encodings that name class and index: 0xC0II.
+    std::vector<uint32_t> enc_a(32), enc_b(32);
+    for (int i = 0; i < 32; ++i) {
+        enc_a[i] = 0xA000u | i;
+        enc_b[i] = 0xB000u | i;
+    }
+    const std::vector<const uint32_t *> enc = {enc_a.data(), enc_b.data()};
+    const std::vector<int> counts = {2, 1};
+    const auto pair_slots = issue_jit_partition({VEC, VEC}, counts);
+    const std::vector<uint32_t> body = issue_jit_body(enc, pair_slots, counts, false);
+    check(body.size() == static_cast<size_t>(ISSUE_MIX_REPEATS(3) * 3), "body length");
+    check(body[0] == 0xA008u && body[1] == 0xB018u && body[2] == 0xA009u &&
+            body[3] == 0xA00Au,
+        "2:1 interleaves A, B, A and each class rotates over its registers");
+    int a = 0;
+    for (uint32_t w : body) a += (w >> 12) == 0xA ? 1 : 0;
+    check(a == 2 * ISSUE_MIX_REPEATS(3), "two A per pattern");
+    const std::vector<uint32_t> blocks = issue_jit_body(enc, pair_slots, counts, true);
+    check(blocks.size() == body.size() && blocks[7] == 0xA00Fu && blocks[8] == 0xB018u,
+        "blocks of eight A then four B");
+
+    const std::vector<uint32_t> tpl = {0x11111111u, 0xF1000421u, 0x54FFFFE1u,
+        0x22222222u, 0xD65F03C0u};
+    std::vector<uint32_t> entry, exit_words;
+    check(issue_jit_split_template(tpl.data(), tpl.size(), &entry, &exit_words) &&
+            entry.size() == 1 && exit_words.size() == 2,
+        "template split at the loop");
+    const std::vector<uint32_t> kernel =
+        issue_jit_kernel(entry, {0xD503201Fu, 0xD503201Fu}, exit_words);
+    check(kernel[4] == 0x54FFFFA1u, "b.ne back over the body and the subs");
+    std::vector<uint32_t> read;
+    check(issue_jit_read_kernel(kernel.data(), kernel.size(), &read) && read == kernel,
+        "an assembled kernel is read up to its ret");
+}
+
+// Where the build can assemble at run time, a loop of NOPs runs.
+void test_jit_runs()
+{
+    if (!issue_jit_supported()) return;
+    IssueJitArena arena;
+    const std::vector<uint32_t> nops(64, 0xD503201Fu);
+    const IssueKernelFn fn = arena.install(issue_jit_kernel({}, nops, {0xD65F03C0u}));
+    check(fn != nullptr, "executable memory");
+    if (fn != nullptr) fn(nullptr, 1000);
 }
 
 } // namespace
 
 int main()
 {
-    test_search_finds_the_peak();
-    test_search_handles_endpoint_maximum();
-    test_search_reports_a_pure_endpoint_maximum();
-    test_search_ignores_noise_within_tolerance();
-    test_search_keeps_a_higher_value_found_by_the_bisection();
     test_verdicts();
-    test_proportional_mix();
+    test_box_and_start();
+    test_feasibility();
+    test_pair_replays_a_neoverse_v2();
+    test_triple_against_brute_force();
+    test_jit_layout();
+    test_jit_runs();
     if (failures == 0) std::printf("issue probe analysis: all tests passed\n");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -20,6 +20,7 @@
 
 #include "sys/common.hpp"
 #include "sys/aligned_memory.hpp"
+#include "issue/issue_jit.hpp"
 #include "issue/issue_layout.h"
 
 namespace cpufb {
@@ -45,8 +46,17 @@ const double kSharedSlack = 1.05;
 const double kIndependentSlack = 0.95;
 // A class peak below this share of its partner's is bounded off the issue ports.
 const double kMinorPeakShare = 0.2;
-// The peak-proportional mix and how many grid neighbours of it are run.
-const size_t kTripleCandidates = 3;
+// Second step: the band below the ceiling W, in IPC.  Absolute rather than a
+// share of W: one instruction lost every other cycle, well above the noise of
+// a measurement and a loss a kernel notices.
+const double kNearCeiling = 0.5;
+// Run-time assembly: the most instructions of one class per pattern, far
+// above any class peak (the box is 1 .. ceil(P_i)); a longer stream than this
+// is not a pattern but a kernel of its own.
+const int kJitCapacity = 16;
+// Assembled kernels compared word by word with their run-time copies before
+// run-time assembly is trusted, per mix.
+const size_t kJitChecks = 3;
 // L1-resident buffer handed to every kernel: the widest load or store form
 // touches eight vectors of up to 256 bytes of it.
 const size_t kBufferBytes = 8192;
@@ -191,23 +201,6 @@ struct ClassState
     double peak; // the larger of the two
 };
 
-// A pair candidate in mixing-fraction order: the pure B kernel, the grid,
-// the pure A kernel.
-struct PairCandidate
-{
-    double fraction; // share of class A
-    int a, b;        // 0 marks a pure kernel
-    const IssueMixKernel *kernel;
-};
-
-std::string ratio_text(const PairCandidate &candidate, const char *name_a,
-    const char *name_b)
-{
-    if (candidate.kernel == nullptr)
-        return std::string("pure ") + (candidate.a > 0 ? name_a : name_b);
-    return std::to_string(candidate.a) + ":" + std::to_string(candidate.b);
-}
-
 void add_row(Table &table, const std::string &item, const std::string &classes,
     const std::string &ipc, const std::string &frontier,
     const std::string &verdict)
@@ -226,111 +219,6 @@ void add_row(Table &table, const std::string &item, const std::string &classes,
 // ---------------------------------------------------------------------------
 // Analysis.
 // ---------------------------------------------------------------------------
-
-IssueSearchResult search_unimodal_maximum(size_t count,
-    const std::function<double(size_t)> &evaluate, double tolerance,
-    double epsilon)
-{
-    IssueSearchResult result = {0, 0.0, 0, 0, 0};
-    if (count == 0) return result;
-    std::vector<double> value(count, 0.0);
-    std::vector<bool> known(count, false);
-    auto get = [&](size_t i) {
-        if (!known[i]) {
-            value[i] = evaluate(i);
-            known[i] = true;
-            ++result.evaluations;
-        }
-        return value[i];
-    };
-
-    // The endpoints are the pure streams, whose peaks are already known, so
-    // they cost nothing and are always candidates: a pair whose mixes all
-    // issue slower than the faster class alone has its maximum there, and a
-    // curve that dips next to an endpoint would otherwise hide it from the
-    // bracket search below.
-    get(0);
-    if (count > 1) get(count - 1);
-
-    // Golden-section search on indices.  Each step drops the part of the
-    // bracket that cannot hold the maximum of a unimodal function; when the
-    // two probes are equal within the noise band the maximum lies between
-    // them and both ends are dropped.
-    size_t low = 0;
-    size_t high = count - 1;
-    while (high - low > 2) {
-        const double span = static_cast<double>(high - low);
-        size_t m1 = low + static_cast<size_t>(std::lround(span * 0.382));
-        size_t m2 = low + static_cast<size_t>(std::lround(span * 0.618));
-        m1 = std::max(m1, low + 1);
-        m2 = std::min(m2, high - 1);
-        if (m2 <= m1) m2 = m1 + 1;
-        const double f1 = get(m1);
-        const double f2 = get(m2);
-        if (f1 > f2 * (1.0 + tolerance))
-            high = m2;
-        else if (f2 > f1 * (1.0 + tolerance))
-            low = m1;
-        else {
-            low = m1;
-            high = m2;
-        }
-    }
-    for (size_t i = low; i <= high; ++i) get(i);
-
-    // The reported maximum is the largest value among every candidate that
-    // was run, including those the interval bisections below sample; when a
-    // bisection finds a larger one (noise, or a curve that is not quite
-    // unimodal) the threshold moves and the interval is searched again, so
-    // the result is self-consistent: no measured candidate exceeds `value`,
-    // and [low, high] is read against that value.
-    auto take_best = [&]() {
-        result.best = 0;
-        result.value = -std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < count; ++i)
-            if (known[i] && value[i] > result.value) {
-                result.value = value[i];
-                result.best = i;
-            }
-    };
-    take_best();
-    for (;;) {
-        const double best_before = result.value;
-        // The near-optimal interval: T is non-decreasing up to the maximum
-        // and non-increasing after it, so each boundary is a bisection.
-        const double threshold = result.value * (1.0 - epsilon);
-        size_t left = 0;
-        if (get(0) < threshold) {
-            size_t l = 0, r = result.best; // f(l) < threshold <= f(r)
-            while (r - l > 1) {
-                const size_t m = (l + r) / 2;
-                if (get(m) >= threshold)
-                    r = m;
-                else
-                    l = m;
-            }
-            left = r;
-        }
-        size_t right = count - 1;
-        if (get(count - 1) < threshold) {
-            size_t l = result.best, r = count - 1; // f(l) >= threshold > f(r)
-            while (r - l > 1) {
-                const size_t m = (l + r) / 2;
-                if (get(m) >= threshold)
-                    l = m;
-                else
-                    r = m;
-            }
-            right = l;
-        }
-        result.low = left;
-        result.high = right;
-        take_best();
-        if (result.value <= best_before) return result;
-        // Every pass that repeats evaluates at least one new candidate (the
-        // new maximum was found by this pass), so this terminates.
-    }
-}
 
 IssueVerdict classify_joint_ceiling(double peak_a, double peak_b, double joint)
 {
@@ -357,47 +245,139 @@ std::string describe_issue_verdict(const IssueVerdict &verdict)
     }
 }
 
-std::vector<size_t> nearest_proportional_mixes(
-    const std::vector<std::vector<int>> &counts,
-    const std::vector<double> &peaks, size_t take)
+std::vector<int> issue_reduce_counts(const std::vector<int> &counts)
 {
-    double total = 0.0;
-    for (double peak : peaks) total += peak;
-    std::vector<std::pair<double, size_t>> ranked;
-    for (size_t i = 0; i < counts.size(); ++i) {
-        int n = 0;
-        for (int c : counts[i]) n += c;
-        double distance = 0.0;
-        for (size_t k = 0; k < peaks.size() && k < counts[i].size(); ++k) {
-            const double share = n > 0 ? counts[i][k] / static_cast<double>(n)
-                                       : 0.0;
-            const double target = total > 0.0 ? peaks[k] / total : 0.0;
-            distance += std::fabs(share - target);
+    int g = 0;
+    for (int c : counts) {
+        int a = g, b = c < 0 ? -c : c;
+        while (b) {
+            const int r = a % b;
+            a = b;
+            b = r;
         }
-        ranked.push_back(std::make_pair(distance, i));
+        g = a;
     }
-    std::sort(ranked.begin(), ranked.end());
-    // Grid entries with the same shares (1:1:1 and 2:2:2) are one mix.
-    std::vector<size_t> chosen;
-    std::vector<std::vector<double>> chosen_shares;
-    for (size_t i = 0; i < ranked.size() && chosen.size() < take; ++i) {
-        const std::vector<int> &entry = counts[ranked[i].second];
-        int n = 0;
-        for (int c : entry) n += c;
-        std::vector<double> shares;
-        for (int c : entry) shares.push_back(n > 0 ? c / static_cast<double>(n) : 0.0);
-        bool duplicate = false;
-        for (const std::vector<double> &seen : chosen_shares) {
-            bool same = seen.size() == shares.size();
-            for (size_t k = 0; same && k < seen.size(); ++k)
-                same = std::fabs(seen[k] - shares[k]) < 1e-9;
-            duplicate |= same;
+    std::vector<int> out(counts);
+    if (g > 1)
+        for (int &c : out) c /= g;
+    return out;
+}
+
+std::vector<int> issue_peak_pattern(const std::vector<double> &peaks,
+    int capacity, double noise, std::vector<int> *box, bool *truncated)
+{
+    std::vector<int> start(peaks.size(), 1);
+    box->assign(peaks.size(), 1);
+    if (truncated) *truncated = false;
+    for (size_t i = 0; i < peaks.size(); ++i) {
+        int top = static_cast<int>(std::ceil(peaks[i] * (1.0 - noise)));
+        top = std::max(top, 1);
+        if (top > capacity) {
+            top = capacity;
+            if (truncated) *truncated = true;
         }
-        if (duplicate) continue;
-        chosen_shares.push_back(shares);
-        chosen.push_back(ranked[i].second);
+        (*box)[i] = top;
+        start[i] = std::min(std::max(static_cast<int>(std::lround(peaks[i])), 1), top);
     }
-    return chosen;
+    return start;
+}
+
+std::vector<std::vector<int>> issue_box_patterns(const std::vector<int> &box)
+{
+    std::vector<std::vector<int>> out;
+    std::vector<int> c(box.size(), 1);
+    if (box.empty()) return out;
+    for (;;) {
+        if (issue_reduce_counts(c) == c) out.push_back(c);
+        size_t i = 0;
+        while (i < c.size() && c[i] == box[i]) c[i++] = 1;
+        if (i == c.size()) break;
+        ++c[i];
+    }
+    return out;
+}
+
+IssueBoxResult search_box_maximum(const std::vector<int> &start,
+    const std::vector<int> &box,
+    const std::function<double(const std::vector<int> &)> &evaluate,
+    double tolerance)
+{
+    IssueBoxResult result = {issue_reduce_counts(start), 0.0, 0};
+    std::map<std::vector<int>, double> known;
+    auto get = [&](const std::vector<int> &counts) {
+        const std::vector<int> key = issue_reduce_counts(counts);
+        std::map<std::vector<int>, double>::const_iterator found = known.find(key);
+        if (found != known.end()) return found->second;
+        const double v = evaluate(key);
+        known[key] = v;
+        ++result.evaluations;
+        return v;
+    };
+    if (start.empty()) return result;
+    std::vector<int> current = start;
+    double value = get(current);
+    for (;;) {
+        std::vector<int> next;
+        double next_value = value;
+        for (size_t i = 0; i < current.size(); ++i)
+            for (int d = -1; d <= 1; d += 2) {
+                std::vector<int> c = current;
+                c[i] += d;
+                if (c[i] < 1 || c[i] > box[i]) continue;
+                const double v = get(c);
+                if (v > next_value) {
+                    next_value = v;
+                    next = c;
+                }
+            }
+        if (next.empty() || next_value <= value * (1.0 + tolerance)) break;
+        current = next;
+        value = next_value;
+    }
+    double best = -1.0;
+    for (const auto &entry : known)
+        if (entry.second > best) {
+            best = entry.second;
+            result.best = entry.first;
+        }
+    result.value = best > 0.0 ? best : 0.0;
+    return result;
+}
+
+bool issue_mix_feasible(const std::vector<double> &shares,
+    const std::vector<double> &peaks, double target, double slack)
+{
+    for (size_t i = 0; i < shares.size() && i < peaks.size(); ++i)
+        if (shares[i] * target > peaks[i] * (1.0 + slack)) return false;
+    return true;
+}
+
+IssueBands map_mix_ratios(const std::vector<std::vector<double>> &shares,
+    const std::vector<double> &peaks, std::vector<double> &values,
+    const std::function<double(size_t)> &evaluate, double ceiling,
+    double noise, double margin, double slack)
+{
+    IssueBands bands;
+    bands.ceiling = 0.0;
+    bands.best = 0;
+    values.resize(shares.size(), -1.0);
+    const double target = ceiling - margin;
+    for (size_t i = 0; i < shares.size(); ++i) {
+        if (values[i] >= 0.0) continue;
+        if (!issue_mix_feasible(shares[i], peaks, target, slack)) continue;
+        values[i] = evaluate(i);
+    }
+    for (size_t i = 0; i < values.size(); ++i)
+        if (values[i] > bands.ceiling) {
+            bands.ceiling = values[i];
+            bands.best = i;
+        }
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (values[i] < 0.0) continue;
+        if (values[i] >= (1.0 - noise) * bands.ceiling) bands.at_ceiling.push_back(i);
+        if (values[i] >= bands.ceiling - margin) bands.near.push_back(i);
+    }
+    return bands;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +436,87 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
             verdict);
     }
 
+    // Run-time assembly of the mixed kernels: entry and exit from the
+    // empty-body kernels, checked word by word against assembled kernels of
+    // every mix before it is used.
+    std::map<std::string, size_t> class_index;
+    for (size_t i = 0; i < input.class_count; ++i) class_index[input.classes[i].name] = i;
+    bool jit = input.jit != nullptr && issue_jit_supported() &&
+        std::getenv("CPUFB_ISSUE_NO_JIT") == nullptr;
+    std::string jit_note = input.jit == nullptr || !issue_jit_supported()
+        ? "assembled grid: no run-time assembly on this architecture"
+        : "assembled grid: CPUFB_ISSUE_NO_JIT set";
+    std::vector<uint32_t> jit_entry[3], jit_exit[3];
+    bool jit_template[3] = {false, false, false};
+    if (jit) {
+        IssueKernelFn templates[3] = {input.jit->tpl_normal,
+            input.jit->tpl_normal_sve, input.jit->tpl_streaming};
+        for (int t = 0; t < 3; ++t) {
+            const uint32_t *words = nullptr;
+            std::memcpy(&words, &templates[t], sizeof(words));
+            jit_template[t] = templates[t] != nullptr &&
+                issue_jit_split_template(words, 4096, &jit_entry[t], &jit_exit[t]);
+        }
+    }
+    // The words of the kernel of `counts` for the classes of `mix`; empty
+    // when the mix's mode has no template.
+    auto jit_words = [&](const IssueMix &mix, const std::vector<int> &counts,
+                         bool blocked) {
+        std::vector<int> banks;
+        std::vector<const uint32_t *> encodings;
+        int mode = ISSUE_MODE_NORMAL, attr = 0;
+        for (int c = 0; c < mix.class_count; ++c) {
+            const IssueClass &info = input.classes[class_index[mix.classes[c]]];
+            banks.push_back(info.bank);
+            encodings.push_back(input.jit->encodings[class_index[mix.classes[c]]]);
+            mode = info.mode;
+            attr |= info.attr;
+        }
+        const int t = mode == ISSUE_MODE_STREAMING ? 2 : (attr ? 1 : 0);
+        if (!jit_template[t]) return std::vector<uint32_t>();
+        return issue_jit_kernel(jit_entry[t],
+            issue_jit_body(encodings, issue_jit_partition(banks, counts), counts, blocked),
+            jit_exit[t]);
+    };
+    if (jit) {
+        size_t checked = 0;
+        for (size_t m = 0; m < input.mix_count && jit; ++m) {
+            const IssueMix &mix = input.mixes[m];
+            bool known = true;
+            for (int c = 0; c < mix.class_count; ++c)
+                known &= class_index.count(mix.classes[c]) > 0;
+            if (!known) continue;
+            for (size_t e = 0; e < mix.kernel_count && e < kJitChecks && jit; ++e) {
+                const IssueMixKernel &kernel = mix.kernels[e];
+                const std::vector<int> counts(kernel.counts, kernel.counts + mix.class_count);
+                for (int blocked = 0; blocked < 2 && jit; ++blocked) {
+                    const IssueKernelFn fn = blocked ? kernel.blocked : kernel.interleaved;
+                    if (fn == nullptr) continue;
+                    const uint32_t *words = nullptr;
+                    std::memcpy(&words, &fn, sizeof(words));
+                    std::vector<uint32_t> assembled;
+                    const std::vector<uint32_t> built = jit_words(mix, counts, blocked != 0);
+                    if (built.empty()) continue; // mode without a template
+                    if (!issue_jit_read_kernel(words, built.size() + 16, &assembled) ||
+                        assembled != built) {
+                        jit = false;
+                        std::string ratio;
+                        for (int c : counts) ratio += (ratio.empty() ? "" : ":") + std::to_string(c);
+                        jit_note = std::string("assembled grid: the run-time kernel of ") +
+                            mix.label + " " + ratio + (blocked ? " (blocks)" : "") +
+                            " differs from the assembled one";
+                    }
+                    ++checked;
+                }
+            }
+        }
+        if (jit)
+            jit_note = "run-time assembled, any pattern up to " +
+                std::to_string(kJitCapacity) + " per class (" +
+                std::to_string(checked) + " kernels identical to the assembled ones)";
+    }
+    IssueJitArena arena;
+
     // Mixes.  Rows are collected first and printed at the end, because the
     // front-end issue width is the largest total IPC any mix reached, pairs
     // included: on a Neoverse V3 the ALU+FSU pair sustains 9.7 while the
@@ -500,79 +561,131 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
             continue;
         }
 
-        if (mix.class_count == 2) {
-            const double peak_a = state[0]->peak;
-            const double peak_b = state[1]->peak;
-            std::vector<PairCandidate> candidates;
-            PairCandidate pure_b = {0.0, 0, 1, nullptr};
-            candidates.push_back(pure_b);
-            for (size_t k = 0; k < mix.kernel_count; ++k) {
-                const IssueMixKernel &kernel = mix.kernels[k];
-                PairCandidate candidate = {
-                    issue_mix_fraction(kernel.counts[0], kernel.counts[1]),
-                    kernel.counts[0], kernel.counts[1], &kernel};
-                candidates.push_back(candidate);
+        // Both steps (issue_probe.hpp), for two or three classes alike.
+        const int nk = mix.class_count;
+        std::vector<double> peaks;
+        double peak_sum = 0.0, peak_max = 0.0;
+        for (int c = 0; c < nk; ++c) {
+            peaks.push_back(state[c]->peak);
+            peak_sum += state[c]->peak;
+            peak_max = std::max(peak_max, state[c]->peak);
+        }
+        std::vector<int> box;
+        bool truncated = false;
+        const std::vector<int> start = issue_peak_pattern(peaks,
+            jit ? kJitCapacity : 1 << 20, kNoiseTolerance, &box, &truncated);
+        std::map<std::vector<int>, const IssueMixKernel *> grid;
+        for (size_t e = 0; e < mix.kernel_count; ++e) {
+            const IssueMixKernel &kernel = mix.kernels[e];
+            grid[issue_reduce_counts(std::vector<int>(kernel.counts,
+                kernel.counts + nk))] = &kernel;
+        }
+        std::map<std::vector<int>, double> value_of, interleaved_of, blocked_of;
+        auto ipc_of = [&](IssueKernelFn fn, int n) {
+            if (fn == nullptr) return 0.0;
+            const double cycles = timer.cycles_per_loop(fn, buffer);
+            return cycles > 0.0
+                ? static_cast<double>(ISSUE_MIX_REPEATS(n)) * n / cycles : 0.0;
+        };
+        auto measured = [&](const std::vector<int> &counts) {
+            std::map<std::vector<int>, double>::const_iterator found = value_of.find(counts);
+            if (found != value_of.end()) return found->second;
+            int n = 0;
+            for (int c : counts) n += c;
+            IssueKernelFn il = nullptr, bl = nullptr;
+            if (jit) {
+                il = arena.install(jit_words(mix, counts, false));
+                if (nk == 2) bl = arena.install(jit_words(mix, counts, true));
+            } else {
+                std::map<std::vector<int>, const IssueMixKernel *>::const_iterator
+                    kernel = grid.find(counts);
+                if (kernel != grid.end()) {
+                    il = kernel->second->interleaved;
+                    bl = kernel->second->blocked;
+                }
             }
-            PairCandidate pure_a = {1.0, 1, 0, nullptr};
-            candidates.push_back(pure_a);
-            std::sort(candidates.begin(), candidates.end(),
-                [](const PairCandidate &l, const PairCandidate &r) {
-                    return l.fraction < r.fraction;
-                });
+            const double vi = ipc_of(il, n), vb = ipc_of(bl, n);
+            interleaved_of[counts] = vi;
+            blocked_of[counts] = vb;
+            value_of[counts] = std::max(vi, vb);
+            return value_of[counts];
+        };
+        const IssueBoxResult first = search_box_maximum(start, box, measured,
+            kNoiseTolerance);
+        std::vector<std::vector<int>> patterns;
+        for (const std::vector<int> &c : issue_box_patterns(box))
+            if (jit || grid.count(c)) patterns.push_back(c);
+        std::vector<std::vector<double>> shares;
+        std::vector<double> values;
+        for (const std::vector<int> &c : patterns) {
+            int n = 0;
+            for (int v : c) n += v;
+            std::vector<double> x;
+            for (int v : c) x.push_back(v / static_cast<double>(n));
+            shares.push_back(x);
+            std::map<std::vector<int>, double>::const_iterator found = value_of.find(c);
+            values.push_back(found != value_of.end() ? found->second : -1.0);
+        }
+        const IssueBands bands = map_mix_ratios(shares, peaks, values,
+            [&](size_t i) { return measured(patterns[i]); }, first.value,
+            kNoiseTolerance, kNearCeiling, kNoiseTolerance);
+        const double ceiling = bands.ceiling;
 
-            std::vector<double> schedule_gap(candidates.size(), 0.0);
-            auto evaluate = [&](size_t i) {
-                const PairCandidate &candidate = candidates[i];
-                if (candidate.kernel == nullptr)
-                    return candidate.a > 0 ? peak_a : peak_b;
-                const int n = candidate.a + candidate.b;
-                const double body =
-                    static_cast<double>(ISSUE_MIX_REPEATS(n)) * n;
-                const double interleaved =
-                    timer.cycles_per_loop(candidate.kernel->interleaved, buffer);
-                const double blocked =
-                    timer.cycles_per_loop(candidate.kernel->blocked, buffer);
-                const double ipc_il = interleaved > 0.0 ? body / interleaved : 0.0;
-                const double ipc_bl = blocked > 0.0 ? body / blocked : 0.0;
-                const double best = std::max(ipc_il, ipc_bl);
-                if (best > 0.0) schedule_gap[i] = (ipc_il - ipc_bl) / best;
-                return best;
-            };
-            const IssueSearchResult search = search_unimodal_maximum(
-                candidates.size(), evaluate, kNoiseTolerance, kNearOptimal);
+        auto counts_text = [](const std::vector<int> &counts) {
+            std::string text;
+            for (int c : counts) text += (text.empty() ? "" : ":") + std::to_string(c);
+            return text;
+        };
+        auto list_text = [&](const std::vector<size_t> &ids) {
+            std::string text;
+            for (size_t i : ids) text += (text.empty() ? "" : ", ") + counts_text(patterns[i]);
+            return text.empty() ? std::string("none") : text;
+        };
+        std::string classes_text, box_text;
+        for (int c = 0; c < nk; ++c) {
+            classes_text += (c ? ":" : "") + std::string(mix.classes[c]);
+            box_text += (c ? "x" : "") + std::to_string(box[c]);
+        }
+        const std::vector<int> best = patterns.empty()
+            ? std::vector<int>() : patterns[bands.best];
+        const std::string frontier = ceiling > 0.0
+            ? "max at " + classes_text + " = " + counts_text(best) + " (start " +
+                counts_text(start) + ", box " + box_text +
+                (truncated ? " cut at " + std::to_string(kJitCapacity) : std::string()) +
+                ", step one " + format_double(first.value, 2) + " after " +
+                std::to_string(first.evaluations) + " patterns); at " +
+                format_double(ceiling, 2) + ": " + list_text(bands.at_ceiling) +
+                "; >= " + format_double(ceiling - kNearCeiling, 2) + ": " +
+                list_text(bands.near) + " (" + std::to_string(value_of.size()) +
+                " of " + std::to_string(patterns.size()) + " patterns run)"
+            : "-";
 
+        if (nk == 2) {
+            const double peak_a = peaks[0], peak_b = peaks[1];
             const char *name_a = mix.classes[0];
             const char *name_b = mix.classes[1];
-            const PairCandidate &best = candidates[search.best];
-            std::string frontier = "max at " + std::string(name_a) + ":" +
-                name_b + " = " + ratio_text(best, name_a, name_b) +
-                "; >= " + format_percent(1.0 - kNearOptimal) + " from " +
-                ratio_text(candidates[search.low], name_a, name_b) + " to " +
-                ratio_text(candidates[search.high], name_a, name_b) + " (" +
-                std::to_string(search.evaluations) + " of " +
-                std::to_string(candidates.size()) + " ratios run)";
-            const IssueVerdict sharing =
-                classify_joint_ceiling(peak_a, peak_b, search.value);
+            // Against the pure peaks the joint ceiling is the faster of the
+            // best mix and either class alone.
+            const double joint = std::max(ceiling, peak_max);
+            const IssueVerdict sharing = classify_joint_ceiling(peak_a, peak_b, joint);
             std::string verdict = describe_issue_verdict(sharing);
-            // The maximum at a pure stream with no mix inside the 97% band
-            // means every mix issued slower than that class alone: the other
-            // class costs more than the slot it takes (a Kunpeng 920F FMOPA
-            // holds the vector pipes for two cycles).  Equal peaks on shared
-            // ports also put the maximum at an endpoint, but then the band
-            // spans the mixes, and the plain verdict stands.
-            const bool blocking =
-                best.kernel == nullptr && search.low == search.high;
+            // Every mix below the faster class alone (by more than 3%): the
+            // other class costs more than the slot it takes (a Kunpeng 920F
+            // FMOPA holds the vector pipes for two cycles).
+            const bool blocking = ceiling < (1.0 - kNearOptimal) * peak_max;
             if (blocking)
                 verdict = std::string("shared and blocking: every mix issues "
                                       "slower than ") +
-                    (best.a > 0 ? name_a : name_b) + " alone";
-            if (best.kernel != nullptr &&
-                std::fabs(schedule_gap[search.best]) > kScheduleNote)
-                verdict += schedule_gap[search.best] > 0.0
-                    ? "; interleaving beats blocks by " +
-                        format_percent(schedule_gap[search.best])
-                    : "; blocks beat interleaving by " +
-                        format_percent(-schedule_gap[search.best]);
+                    (peak_a >= peak_b ? name_a : name_b) + " alone";
+            if (!blocking && !best.empty()) {
+                const double vi = interleaved_of[best], vb = blocked_of[best];
+                const double gap = std::max(vi, vb) > 0.0
+                    ? (vi - vb) / std::max(vi, vb) : 0.0;
+                if (std::fabs(gap) > kScheduleNote)
+                    verdict += gap > 0.0
+                        ? "; interleaving beats blocks by " + format_percent(gap)
+                        : "; blocks beat interleaving by " + format_percent(-gap);
+            }
             // A class whose own peak is a small fraction of its partner's is
             // not issue-bound (an Apple M4 issues streaming-mode stores at
             // 0.05 per cycle against 1.8 loads); the mix then only shows
@@ -582,10 +695,8 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                 verdict += std::string("; ") + (peak_a < peak_b ? name_a : name_b) +
                     " peaks at " + format_double(smaller, 2) +
                     " alone, so its own path, not the issue ports, bounds this row";
-            DeferredRow row = {mix.label, names,
-                format_double(search.value, 2), frontier, verdict,
-                search.value, true, sharing.sharing == ISSUE_SHARED,
-                blocking};
+            DeferredRow row = {mix.label, names, format_double(joint, 2), frontier,
+                verdict, joint, true, sharing.sharing == ISSUE_SHARED, blocking};
             rows.push_back(row);
             // Preserve the SME anchor's measured pure rate; maximizing total
             // IPC alone can select a mix that slows the main computation.
@@ -620,53 +731,19 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                              "limit)");
             }
         } else {
-            std::vector<std::vector<int>> counts;
-            for (size_t k = 0; k < mix.kernel_count; ++k)
-                counts.push_back(std::vector<int>(mix.kernels[k].counts,
-                    mix.kernels[k].counts + mix.class_count));
-            std::vector<double> peaks;
-            double sum = 0.0;
-            for (int k = 0; k < mix.class_count; ++k) {
-                peaks.push_back(state[k]->peak);
-                sum += state[k]->peak;
-            }
-            const std::vector<size_t> chosen =
-                nearest_proportional_mixes(counts, peaks, kTripleCandidates);
-            double best_ipc = 0.0;
-            size_t best_index = 0;
-            for (size_t chosen_index : chosen) {
-                const IssueMixKernel &kernel = mix.kernels[chosen_index];
-                int n = 0;
-                for (int k = 0; k < mix.class_count; ++k) n += kernel.counts[k];
-                const double cycles =
-                    timer.cycles_per_loop(kernel.interleaved, buffer);
-                const double ipc = cycles > 0.0
-                    ? static_cast<double>(ISSUE_MIX_REPEATS(n)) * n / cycles
-                    : 0.0;
-                if (ipc > best_ipc) {
-                    best_ipc = ipc;
-                    best_index = chosen_index;
-                }
-            }
-            std::string ratio;
-            for (int k = 0; k < mix.class_count; ++k)
-                ratio += (k ? ":" : "") +
-                    std::to_string(mix.kernels[best_index].counts[k]);
             std::string verdict;
-            if (best_ipc >= kIndependentSlack * sum)
+            if (ceiling >= kIndependentSlack * peak_sum)
                 verdict = "front end not the limit: reaches the sum of the "
                           "class peaks (" +
-                    format_double(sum, 2) + ")";
+                    format_double(peak_sum, 2) + ")";
             else
                 verdict = "the three-class stream sustains " +
-                    format_double(best_ipc, 1) +
+                    format_double(ceiling, 1) +
                     " instructions per cycle, below the class peaks' sum of " +
-                    format_double(sum, 2);
+                    format_double(peak_sum, 2);
             DeferredRow row = {mix.label, names,
-                best_ipc > 0.0 ? format_double(best_ipc, 2) : "-",
-                "best of " + std::to_string(chosen.size()) +
-                    " peak-proportional mixes at " + ratio,
-                verdict, best_ipc, false, false, false};
+                ceiling > 0.0 ? format_double(ceiling, 2) : "-", frontier, verdict,
+                ceiling, false, false, false};
             rows.push_back(row);
         }
     }
@@ -702,6 +779,7 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                 row.verdict);
 
     add_row(table, "Cycle source", "-", "-", "-", timer.source());
+    add_row(table, "Mix kernels", "-", "-", "-", jit_note);
     aligned_deallocate(allocation);
     return true;
 }

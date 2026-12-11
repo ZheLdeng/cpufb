@@ -102,6 +102,7 @@ add_library(cpufb_common OBJECT
     "${CPUFB_COMMON_DIR}/benchmark_tables.cpp"
     "${CPUFB_COMMON_DIR}/cli.cpp"
     "${CPUFB_COMMON_DIR}/issue/issue_probe.cpp"
+    "${CPUFB_COMMON_DIR}/issue/issue_jit.cpp"
     "${CPUFB_COMMON_DIR}/cache/prefetch_probe.cpp"
     "${CPUFB_COMMON_DIR}/sys/system_info.cpp"
     "${CPUFB_COMMON_DIR}/table.cpp"

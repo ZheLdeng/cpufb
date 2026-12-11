@@ -482,15 +482,29 @@ instruction class and per pair of classes, how the core issues them:
 2. **Mixes.** The pairs are the compute:load, compute:store and load:store
    mixes of each vector form, the FSU and LSU classes against the ALU, SVE
    against NEON, and SME `fmopa` (FP32 and FP64) against the streaming-mode
-   SVE compute, load and store. For a pair (A, B) the probe measures the total IPC of a stream
-   with a fraction x of class-A instructions on the Farey grid of small-integer
-   ratios (a + b <= 8, 21 ratios) plus the two pure endpoints. Total IPC is
-   unimodal in x, so the maximum is found by golden-section search in about
-   seven kernel runs, and the interval of ratios within 3% of the maximum by
-   bisection on either side, a few runs more; the grid itself is never run
-   in full. Each ratio is run evenly interleaved and in
-   blocks; the faster schedule counts, and a gap above 3% is noted.
-3. **Verdict.** The maximum T* against the peaks: T* near max(P_A, P_B)
+   SVE compute, load and store; the triples are the ALU, FSU and LSU issue
+   width. A mix runs integer patterns c (c_i instructions of class i, evenly
+   interleaved; pairs also in blocks, the faster counting) in two steps.
+   First the ceiling W: from the pattern c_i = round(P_i) that joins every
+   class at its own peak, the probe moves one instruction at a time
+   (c_i +/- 1) to the fastest neighbour while it gains more than 1%, inside
+   the box 1 <= c_i <= ceil(P_i) (a class cannot issue more than its peak
+   per cycle). Then the map: a pattern with shares x_i reaches a total t only
+   if x_i t <= P_i, so every pattern of the box that passes this at
+   t = W - 0.5 is run (those run before are reused), and the Frontier column
+   lists the patterns within 1% of W and those within 0.5 IPC of it. The
+   test is necessary, not sufficient; the bands are measured, a pattern above
+   W raises it, and no unimodality is assumed. On ARM64 the kernels of the
+   patterns are assembled at run time (`common/issue/issue_jit.cpp`): the
+   assembler emits every class's instruction on every register of its bank
+   and kernels with an empty body, and a pattern's kernel is their entry, the
+   pattern's instructions in the order the assembled kernels use, the loop
+   and their exit. Before use, the run-time copies of the first grid kernels
+   of every mix are compared word by word with the assembled ones; the
+   "Mix kernels" row reports the result. Where that is unavailable or a word
+   differs (x86-64, `CPUFB_ISSUE_NO_JIT=1`), the same steps use the
+   assembled grid only (pairs a + b <= 8, triples a + b + c <= 6).
+3. **Verdict.** The ceiling T* (or the faster class alone) against the peaks: T* near max(P_A, P_B)
    means one shared set of issue ports (mixing adds nothing); T* near
    P_A + P_B means independent ports; anything between is a shared budget of
    P_A + P_B - T* instructions per cycle.
@@ -501,10 +515,9 @@ instruction class and per pair of classes, how the core issues them:
    work rides along without slowing the matrix unit, which is what a kernel
    interleaving loads or epilogue work with `fmopa` needs. `not available`
    when no ratio keeps the anchor there (an M4 Pro's streaming stores).
-4. **Issue width.** The three-class mix (ALU, FSU, LSU) nearest to the
-   peak-proportional shares, and its grid neighbours, give the total IPC the
-   front end sustains; when it reaches the sum of the class peaks the front
-   end is not the limit.
+4. **Issue width.** The ceiling of the three-class mix (ALU, FSU, LSU) is
+   the total IPC the front end sustains; when it reaches the sum of the
+   class peaks the front end is not the limit.
 
 The table has five columns: Item, Classes, IPC, Frontier (the best ratio and
 the near-optimal interval, or the chain check for a peak) and Verdict.

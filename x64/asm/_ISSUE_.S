@@ -1,21 +1,28 @@
 /* Issue-probe kernels for x86-64.  The framework (slots, partitions,
- * patterns, kernel shapes, the .def expansion) is common/issue_asm.h; this
- * file supplies what is specific to the architecture: the instruction of
- * each class, the register banks, the function entry and exit.
+ * patterns, kernel shapes, the .def expansion, the run-time assembly tables)
+ * is common/issue_asm.h; this file supplies what is specific to the
+ * architecture: the instruction of each class, the register banks, the
+ * function entry and exit.
  *
  * Every kernel is
  *     void issue_<...>(const void *l1_buffer / rdi /, int64_t loops / rsi /)
  * r12 holds the ALU addend.  Vector instructions use their own register as
  * every operand, so all sixteen registers 0-15 of the kernel's widest form
  * are chains; general-purpose chains are rax, rcx, rdx, r8-r11, rbx, rbp and
- * r13-r15.  The class attribute (6th .def field) is the register width the
- * kernel must zero at entry: 0 xmm, 1 ymm, 2 zmm.
+ * r13-r15; AMX tile products accumulate into tmm0-tmm3 from tmm4 and tmm5.
+ * The class attribute (6th .def field) is the set-up the kernel needs: 0 xmm,
+ * 1 ymm, 2 zmm registers zeroed at entry, 3 zmm and the AMX tiles configured
+ * and zeroed (released at exit).
  *
  * Adding a class takes one ISSUE_INS_<name> macro here and one line in
  * x64/kernel/issue_classes.def.
  */
 
 #include "issue/issue_layout.h"
+
+#if (defined(_AMX_BF16_) || defined(_AMX_INT8_)) && defined(__linux__)
+#define ISSUE_AMX 1
+#endif
 
     .text
 
@@ -61,15 +68,37 @@
     vmovups %zmm\r, (\r * 64)(%rdi)
 .endm
 
+#ifdef _AVX512_VNNI_
+.macro ISSUE_INS_avx512_vnni r
+    vpdpbusd %zmm\r, %zmm\r, %zmm\r
+.endm
+#endif
+
+#ifdef ISSUE_AMX
+.macro ISSUE_INS_amx_bf16 r
+    tdpbf16ps %tmm5, %tmm4, %tmm\r
+.endm
+
+.macro ISSUE_INS_amx_int8 r
+    tdpbssd %tmm5, %tmm4, %tmm\r
+.endm
+#endif
+
 /* -------------------------------------------------------------------------
  * Register banks.  Chain indices are positions in a bank's list: vector
  * registers 0-15 (16), general registers rax, rcx, rdx, r8-r11, rbx, rbp,
- * r13-r15 (12).
+ * r13-r15 (12), tiles tmm0-tmm3 (4).
  * ---------------------------------------------------------------------- */
 
 .macro ISSUE_EMIT cls, bank, idx
     .if \bank == ISSUE_BANK_VEC
         .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+            .if (\idx) == \r
+                ISSUE_INS_\cls \r
+            .endif
+        .endr
+    .elseif \bank == ISSUE_BANK_ZA
+        .irp r, 0,1,2,3
             .if (\idx) == \r
                 ISSUE_INS_\cls \r
             .endif
@@ -89,19 +118,23 @@
     .set ISSUE_FULL_VEC, 16
     .set ISSUE_HALF_GPR, 6
     .set ISSUE_FULL_GPR, 12
-    .set ISSUE_HALF_ZA, 1
-    .set ISSUE_FULL_ZA, 1
+    .set ISSUE_HALF_ZA, 2
+    .set ISSUE_FULL_ZA, 4
+    .set ISSUE_ZA_CHAINS, 4
 
 .macro ISSUE_SLOT_PURE slot, cls, chains
     ISSUE_SET_SLOT \slot, 0, \chains
 .endm
 
-/* A vector class alone in its bank rotates over all sixteen registers; a
- * general-purpose class over eight of its twelve (a multiple of the pattern
- * repeat count, so the rotation restarts at the loop boundary). */
+/* A vector class alone in its bank rotates over all sixteen registers, a
+ * tile class over its four tiles, a general-purpose class over eight of its
+ * twelve (a multiple of the pattern repeat count, so the rotation restarts
+ * at the loop boundary). */
 .macro ISSUE_SLOT_DEFAULT slot, cls
     .if ISSUE_BANK_\cls == ISSUE_BANK_VEC
         ISSUE_SET_SLOT \slot, 0, 16
+    .elseif ISSUE_BANK_\cls == ISSUE_BANK_ZA
+        ISSUE_SET_SLOT \slot, 0, 4
     .else
         ISSUE_SET_SLOT \slot, 0, 8
     .endif
@@ -120,7 +153,7 @@
     ISSUE_SET_SLOT C, 12, 4
 .endm
 
-/* The kernel attribute is the widest form among its classes. */
+/* The kernel attribute is the largest set-up among its classes. */
 .macro ISSUE_COMBINE_ATTR2 A, B
     .if ISSUE_ATTR_\A >= ISSUE_ATTR_\B
         .set issue_attr, ISSUE_ATTR_\A
@@ -139,7 +172,7 @@
 /* -------------------------------------------------------------------------
  * Function entry and exit: callee-saved registers, the addend, zeroed
  * vector registers of the kernel's widest form so that FMA chains stay
- * finite, vzeroupper on the way out.
+ * finite, the tiles for AMX, vzeroupper on the way out.
  * ---------------------------------------------------------------------- */
 
 .macro ISSUE_KERNEL_BEGIN name, mode, attr
@@ -156,7 +189,7 @@
     push %r14
     push %r15
     mov $3, %r12
-    .if \attr == 2
+    .if \attr >= 2
         .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
             vpxord %zmm\r, %zmm\r, %zmm\r
         .endr
@@ -169,12 +202,35 @@
             xorps %xmm\r, %xmm\r
         .endr
     .endif
+#ifdef ISSUE_AMX
+    /* Palette 1, tiles 0-7 of 16 rows by 64 bytes, built on the stack so
+     * that the entry is position-independent (run-time kernels copy it). */
+    .if \attr == 3
+        sub $64, %rsp
+        vmovdqu64 %zmm0, (%rsp)
+        movb $1, (%rsp)
+        .irp t, 0,1,2,3,4,5,6,7
+            movw $64, (16 + 2 * \t)(%rsp)
+            movb $16, (48 + \t)(%rsp)
+        .endr
+        ldtilecfg (%rsp)
+        add $64, %rsp
+        .irp t, 0,1,2,3,4,5
+            tilezero %tmm\t
+        .endr
+    .endif
+#endif
 1:
 .endm
 
 .macro ISSUE_KERNEL_END mode, attr
     dec %rsi
     jne 1b
+#ifdef ISSUE_AMX
+    .if \attr == 3
+        tilerelease
+    .endif
+#endif
     .if \attr >= 1
         vzeroupper
     .endif
@@ -187,7 +243,37 @@
     ret
 .endm
 
+/* -------------------------------------------------------------------------
+ * Run-time assembly (common/issue/issue_asm.h emits the tables): a record is
+ * the four-byte header and the instruction, whose length the assembler
+ * measures.
+ * ---------------------------------------------------------------------- */
+
+.macro ISSUE_JIT_LABEL name
+    .globl \name
+\name:
+.endm
+
+.macro ISSUE_ENC_RECORD cls, bank, idx
+    .if ((\bank == ISSUE_BANK_VEC) && ((\idx) < 16)) || ((\bank == ISSUE_BANK_GPR) && ((\idx) < 12)) || ((\bank == ISSUE_BANK_ZA) && ((\idx) < 4))
+        .byte 2f - 1f, 0, 0, 0
+1:
+        ISSUE_EMIT \cls, \bank, \idx
+2:
+    .else
+        .byte 0, 0, 0, 0
+    .endif
+.endm
+
 #include "issue/issue_asm.h"
+
+/* Empty-body kernels per set-up: xmm, ymm, zmm, zmm with tiles. */
+    ISSUE_JIT_TEMPLATE 0, 0
+    ISSUE_JIT_TEMPLATE 0, 1
+    ISSUE_JIT_TEMPLATE 0, 2
+#ifdef ISSUE_AMX
+    ISSUE_JIT_TEMPLATE 0, 3
+#endif
 
 #ifndef _WIN32
 .section .note.GNU-stack,"",@progbits

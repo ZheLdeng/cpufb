@@ -474,16 +474,18 @@ instruction class and per pair of classes, how the core issues them:
 1. **Peaks.** Every class (`add x`, NEON `fmla`, `ldr q` and `str q`, SVE
    `fmla`, `ld1w` and `st1w`, SME `fmopa` in FP32 and, with SME-F64F64,
    `fmopa za.d`, and the streaming-mode SVE forms on ARM64; scalar `add`,
-   SSE/AVX/AVX-512 FMA, loads and AVX/AVX-512 stores on x86-64) runs as a
+   SSE/AVX/AVX-512 FMA, loads and AVX/AVX-512 stores, AVX-512 VNNI
+   `vpdpbusd` and AMX `tdpbf16ps`/`tdpbssd` on x86-64) runs as a
    stream of
    independent instructions rotating over its own registers. The peak is the
    IPC over all chains; a half-chain run must agree within 2%, otherwise the
    row says the accumulator latency, not the issue width, bounded it.
 2. **Mixes.** The pairs are the compute:load, compute:store and load:store
    mixes of each vector form, the FSU and LSU classes against the ALU, SVE
-   against NEON, and SME `fmopa` (FP32 and FP64) against the streaming-mode
-   SVE compute, load and store; the triples are the ALU, FSU and LSU issue
-   width. A mix runs integer patterns c (c_i instructions of class i, evenly
+   against NEON, SME `fmopa` (FP32 and FP64) against the streaming-mode
+   SVE compute, load and store, AVX-512 FMA against VNNI, and AMX against
+   AVX/AVX-512 FMA, VNNI, loads and the other AMX type; the triples are the
+   ALU, FSU and LSU issue width. A mix runs integer patterns c (c_i instructions of class i, evenly
    interleaved; pairs also in blocks, the faster counting) in two steps.
    First the ceiling W: from the pattern c_i = round(P_i) that joins every
    class at its own peak, the probe moves one instruction at a time
@@ -494,22 +496,47 @@ instruction class and per pair of classes, how the core issues them:
    t = W - 0.5 is run (those run before are reused), and the Frontier column
    lists the patterns within 1% of W and those within 0.5 IPC of it. The
    test is necessary, not sufficient; the bands are measured, a pattern above
-   W raises it, and no unimodality is assumed. On ARM64 the kernels of the
-   patterns are assembled at run time (`common/issue/issue_jit.cpp`): the
-   assembler emits every class's instruction on every register of its bank
-   and kernels with an empty body, and a pattern's kernel is their entry, the
-   pattern's instructions in the order the assembled kernels use, the loop
-   and their exit. Before use, the run-time copies of the first grid kernels
-   of every mix are compared word by word with the assembled ones; the
-   "Mix kernels" row reports the result. Where that is unavailable or a word
-   differs (x86-64, `CPUFB_ISSUE_NO_JIT=1`), the same steps use the
-   assembled grid only (pairs a + b <= 8, triples a + b + c <= 6).
+   W raises it, and no unimodality is assumed. On ARM64 and x86-64 the
+   kernels of the patterns are assembled at run time
+   (`common/issue/issue_jit.cpp`): the assembler emits every class's
+   instruction on every register of its bank and kernels with an empty body,
+   and a pattern's kernel is their entry, the pattern's instructions in the
+   order the assembled kernels use, the loop and their exit. Before use, the
+   run-time copies of the first grid kernels of every mix are compared byte
+   by byte with the assembled ones; the "Mix kernels" row reports the result.
+   Where that is unavailable or a byte differs (`CPUFB_ISSUE_NO_JIT=1`), the
+   same steps use the assembled grid only (pairs a + b <= 8, triples
+   a + b + c <= 6).
 3. **Verdict.** The ceiling T* (or the faster class alone) against the peaks: T* near max(P_A, P_B)
    means one shared set of issue ports (mixing adds nothing); T* near
    P_A + P_B means independent ports; anything between is a shared budget of
    P_A + P_B - T* instructions per cycle.
-3b. **Anchored rows.** For every pair whose first class is an SME outer
-   product, a second row `<label> anchored` scans all ratios and reports the
+3a. **Coexistence.** Every pair also gets a row `<label> coexistence`:
+   whether the two classes use separate resources, one shared resource, or
+   interact in a way no fixed sharing explains. A stream of n_A and n_B
+   instructions needs at least C_ind = max(n_A/P_A, n_B/P_B) cycles with
+   separate resources and C_sh = n_A/P_A + n_B/P_B with one shared resource;
+   the sharing degree of the measured C is s = (C - C_ind)/(C_sh - C_ind).
+   It is measured at the balanced pattern n_A:n_B = P_A:P_B (1:32 for an AMX
+   tile product against 512-bit FMAs), where the two bounds are furthest
+   apart, interleaved and in blocks. A second pattern with twice the share of
+   the first class checks the reading: one fixed sharing means
+   C = max(n_A/P_A, n_B/P_B, a_A n_A + a_B n_B) at both patterns for some
+   occupancy 0 <= a_i <= 1/P_i; when none fits within 10%, or s > 1, the
+   verdict is `nonlinear` and names the classes the balanced mix holds below
+   90% of their peaks (AMX switches off one of the two 512-bit FMA ports on
+   Granite Rapids; a Kunpeng 920F FMOPA holds a vector pipe). The Frontier
+   column gives s at both patterns, s in blocks and the per-class IPC; s at
+   or below 0.1 reads `separate resources`, at or above 0.9 `one shared
+   resource`, between `partly shared resources`, and blocks differing by more
+   than 0.1 add `order matters`. Without run-time assembly the grid patterns
+   nearest to the two are used, and a balanced pattern the grid cannot come
+   within 25% of (an AMX product against 32 FMAs) reads `not determined`,
+   since far from the balance one class saturates first and hides the other.
+   Two patterns, each interleaved and in blocks, per pair.
+3b. **Anchored rows.** For every pair whose first class is a matrix outer
+   product (SME `fmopa`, AMX) and whose second is not, a row
+   `<label> anchored` scans all ratios and reports the
    largest companion:anchor ratio at which the `fmopa` stream still runs
    within 97% of its own peak, with both rates: how much streaming-mode SVE
    work rides along without slowing the matrix unit, which is what a kernel
@@ -524,20 +551,21 @@ the near-optimal interval, or the chain check for a peak) and Verdict.
 
 Every kernel is generated at build time by assembler macros from a class list,
 `<arch>/kernel/issue_classes.def`, which the C++ tables include too, so the
-two cannot drift apart. The framework is shared: `common/issue/issue_asm.h` holds
-the slot, partition, pattern and kernel-shape macros and expands the class
-list, `common/issue/issue_kernel_tables.inc` builds the C++ tables, and
-`run_issue_probe_category()` is the driver both backends call. An
-architecture file `<arch>/asm/_ISSUE_.S` supplies only the instruction of
-each class, its register banks and the function entry and exit. Adding a
-class takes one line in the `.def`, one three-line `ISSUE_INS_<name>` macro
-in the `.S` that emits the instruction on register `\r`, and the pairs it
-should be tested against. Classes carry a register bank (general, vector or
-ZA), a processor mode (normal or streaming; the assembler refuses to mix
-modes), an architecture attribute (SVE predicates on ARM64, register width
-on x86) and a runtime feature token; mixes whose class the machine lacks
-print "not available" with the missing feature, and classes the toolchain
-could not compile (an assembler without `+sme`) have no rows at all.
+two cannot drift apart. The framework is shared: `common/issue/issue_asm.h`
+holds the slot, partition, pattern and kernel-shape macros, expands the class
+list and emits the run-time assembly tables,
+`common/issue/issue_kernel_tables.inc` builds the C++ tables, and
+`run_issue_probe_category()` is the driver both backends call. An architecture
+file `<arch>/asm/_ISSUE_.S` supplies only the instruction of each class, its
+register banks and the function entry and exit. Adding a class takes one line
+in the `.def`, one three-line `ISSUE_INS_<name>` macro in the `.S` that emits
+the instruction on register `\r`, and the pairs it should be tested against.
+Classes carry a register bank (general, vector or matrix tiles: SME ZA, AMX
+tmm), a processor mode (normal or streaming; the assembler refuses to mix
+modes), an architecture attribute (SVE predicates on ARM64, register width and
+AMX tile set-up on x86) and a runtime feature token; mixes whose class the
+machine lacks print "not available" with the missing feature, and classes the
+toolchain could not compile (an assembler without `+sme`) have no rows at all.
 
 ## Automated CLI regression tests
 

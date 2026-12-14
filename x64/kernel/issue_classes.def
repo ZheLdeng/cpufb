@@ -3,17 +3,19 @@
 /* Included several times, by x64/asm/_ISSUE_.S to emit the kernels and by */
 /* x64/kernel/issue_kernels.cpp to build the tables; no include guard. */
 /* */
-/*   ISSUE_CLASS(name, instruction, unit, bank, mode, width, feature) */
+/*   ISSUE_CLASS(name, instruction, unit, bank, mode, set-up, feature) */
 /*     name        symbol token; the assembly defines ISSUE_INS_<name> \r */
 /*     instruction display form */
-/*     unit        "ALU", "FSU" or "LSU" */
-/*     bank        GPR or VEC */
+/*     unit        "ALU", "FSU", "LSU" or "AMX" */
+/*     bank        GPR, VEC or ZA (AMX tiles) */
 /*     mode        NORMAL (x86 has no second mode) */
-/*     width       0 xmm, 1 ymm, 2 zmm: the widest register the kernel must */
-/*                 zero at entry and clean up with vzeroupper at exit */
+/*     set-up      0 xmm, 1 ymm, 2 zmm: the widest register the kernel must */
+/*                 zero at entry and clean up with vzeroupper at exit; 3 zmm */
+/*                 and the AMX tiles configured at entry, released at exit */
 /*     feature     CPUID feature name checked before the class is run */
 /* */
-/*   ISSUE_PAIR(A, B, label)      every ratio of the Farey grid, both schedules */
+/*   ISSUE_PAIR(A, B, label)      every ratio of the Farey grid, both schedules; */
+/*                                its ratio row and its coexistence row */
 /*   ISSUE_TRIPLE(A, B, C, label) the triple grid, interleaved */
 
 ISSUE_CLASS(alu, "add r64", "ALU", GPR, NORMAL, 0, "")
@@ -25,6 +27,15 @@ ISSUE_CLASS(avx_store, "vmovups ymm store", "LSU", VEC, NORMAL, 1, "avx")
 ISSUE_CLASS(avx512_fma, "vfmadd231ps zmm", "FSU", VEC, NORMAL, 2, "avx512f")
 ISSUE_CLASS(avx512_load, "vmovups zmm", "LSU", VEC, NORMAL, 2, "avx512f")
 ISSUE_CLASS(avx512_store, "vmovups zmm store", "LSU", VEC, NORMAL, 2, "avx512f")
+#ifdef _AVX512_VNNI_
+ISSUE_CLASS(avx512_vnni, "vpdpbusd zmm", "FSU", VEC, NORMAL, 2, "avx512_vnni")
+#endif
+#if defined(_AMX_BF16_) && defined(__linux__)
+ISSUE_CLASS(amx_bf16, "tdpbf16ps tmm", "AMX", ZA, NORMAL, 3, "amx_bf16")
+#endif
+#if defined(_AMX_INT8_) && defined(__linux__)
+ISSUE_CLASS(amx_int8, "tdpbssd tmm", "AMX", ZA, NORMAL, 3, "amx_int8")
+#endif
 
 ISSUE_PAIR(avx_fma, avx_load, "AVX compute:load")
 ISSUE_PAIR(avx_fma, avx_store, "AVX compute:store")
@@ -35,6 +46,20 @@ ISSUE_PAIR(avx_fma, avx512_fma, "AVX + AVX-512")
 ISSUE_PAIR(avx_fma, alu, "FSU + ALU")
 ISSUE_PAIR(avx_load, alu, "LSU + ALU")
 ISSUE_PAIR(sse_add, sse_load, "SSE compute:load")
+#ifdef _AVX512_VNNI_
+ISSUE_PAIR(avx512_fma, avx512_vnni, "AVX-512 FMA + VNNI")
+#endif
+#if defined(_AMX_BF16_) && defined(__linux__)
+ISSUE_PAIR(amx_bf16, avx512_fma, "AMX + AVX-512")
+ISSUE_PAIR(amx_bf16, avx_fma, "AMX + AVX")
+ISSUE_PAIR(amx_bf16, avx512_load, "AMX + AVX-512 load")
+#endif
+#if defined(_AMX_INT8_) && defined(_AVX512_VNNI_) && defined(__linux__)
+ISSUE_PAIR(amx_int8, avx512_vnni, "AMX + AVX-512 VNNI")
+#endif
+#if defined(_AMX_BF16_) && defined(_AMX_INT8_) && defined(__linux__)
+ISSUE_PAIR(amx_bf16, amx_int8, "AMX BF16 + INT8")
+#endif
 
 ISSUE_TRIPLE(alu, avx_fma, avx_load, "Issue width")
 ISSUE_TRIPLE(alu, sse_add, sse_load, "Issue width (SSE)")

@@ -27,13 +27,14 @@ namespace cpufb {
 
 namespace {
 
-// Two mixed-kernel samples closer than this are the same measurement: the
+// Two kernel samples closer than this are the same measurement: the
 // fastest-of-n minimum of an L1-resident stream repeats to well under one
-// percent on every core tried, and the golden-section search must not follow
-// a difference it cannot trust.
+// percent on every core tried, and no search step may follow a difference it
+// cannot trust.
 const double kNoiseTolerance = 0.01;
-// The near-optimal interval: ratios that still reach this share of the best
-// total IPC.  The same 97% knee the pair tool used.
+// A mix whose ceiling stays this share below the faster class alone is
+// blocking; an SME anchor is kept by a mix while it issues within this share
+// of its pure rate.
 const double kNearOptimal = 0.03;
 // Pure peaks: half and full chain counts must agree this closely, otherwise
 // the accumulator latency, not the issue width, bounded the kernel.
@@ -50,11 +51,31 @@ const double kMinorPeakShare = 0.2;
 // share of W: one instruction lost every other cycle, well above the noise of
 // a measurement and a loss a kernel notices.
 const double kNearCeiling = 0.5;
+// ... but never more than this share of W, so that a slow mix (an SME outer
+// product at 0.4 IPC) keeps a positive band.
+const double kNearShare = 0.1;
 // Run-time assembly: the most instructions of one class per pattern, far
 // above any class peak (the box is 1 .. ceil(P_i)); a longer stream than this
 // is not a pattern but a kernel of its own.
 const int kJitCapacity = 16;
-// Assembled kernels compared word by word with their run-time copies before
+// Coexistence: the largest count of one class in the balanced pattern, enough
+// for an AMX tile product against 32 vector FMAs.
+const int kCoexCapacity = 64;
+// Coexistence: sharing degrees at or below kSeparate read as separate
+// resources, at or above kSame as one; blocks and interleaving differing by
+// more than kOrderGap make the reading order-dependent.  Occupancies must
+// explain the points within kCoexFit: a class driven to its own peak in a mix
+// loses some percent to scheduling (eight chains of latency four leave no
+// slack), while the interactions the check is for cost a third or more.
+const double kSeparate = 0.1;
+// The balanced pattern may miss P_A : P_B by this much (log ratio) to stay
+// short; a grid pattern further than kGridSlack from it does not measure s.
+const double kRatioSlack = 0.05;
+const double kGridSlack = 0.25;
+const double kSame = 0.9;
+const double kCoexFit = 0.1;
+const double kOrderGap = 0.1;
+// Assembled kernels compared byte by byte with their run-time copies before
 // run-time assembly is trusted, per mix.
 const size_t kJitChecks = 3;
 // L1-resident buffer handed to every kernel: the widest load or store form
@@ -69,6 +90,8 @@ double elapsed_seconds(const timespec &start, const timespec &end)
 
 std::string format_double(double value, int precision)
 {
+    // No "-0.00": a value that rounds to zero prints as zero.
+    if (std::fabs(value) < 0.5 * std::pow(10.0, -precision)) value = 0.0;
     char text[64];
     std::snprintf(text, sizeof(text), "%.*f", precision, value);
     return text;
@@ -297,6 +320,36 @@ std::vector<std::vector<int>> issue_box_patterns(const std::vector<int> &box)
     return out;
 }
 
+double issue_near_margin(double ceiling, double margin, double share)
+{
+    return std::max(0.0, std::min(margin, share * ceiling));
+}
+
+std::vector<int> issue_nearest_pattern(
+    const std::vector<std::vector<int>> &patterns, const std::vector<int> &target)
+{
+    auto shares = [](const std::vector<int> &c) {
+        double n = 0.0;
+        for (int v : c) n += v;
+        std::vector<double> x;
+        for (int v : c) x.push_back(n > 0.0 ? v / n : 0.0);
+        return x;
+    };
+    const std::vector<double> want = shares(target);
+    std::vector<int> best = target;
+    double best_d = -1.0;
+    for (const std::vector<int> &c : patterns) {
+        const std::vector<double> x = shares(c);
+        double d = 0.0;
+        for (size_t i = 0; i < x.size() && i < want.size(); ++i) d += std::fabs(x[i] - want[i]);
+        if (best_d < 0.0 || d < best_d) {
+            best_d = d;
+            best = c;
+        }
+    }
+    return best;
+}
+
 IssueBoxResult search_box_maximum(const std::vector<int> &start,
     const std::vector<int> &box,
     const std::function<double(const std::vector<int> &)> &evaluate,
@@ -380,6 +433,81 @@ IssueBands map_mix_ratios(const std::vector<std::vector<double>> &shares,
     return bands;
 }
 
+std::vector<int> issue_balanced_pattern(double peak_a, double peak_b, int capacity)
+{
+    std::vector<int> best = {1, 1};
+    if (peak_a <= 0.0 || peak_b <= 0.0 || capacity < 1) return best;
+    const double want = peak_a / peak_b;
+    // Every a with its nearest b, cut to the capacity; the shortest pattern
+    // within kRatioSlack of P_A : P_B, else the nearest one.  The peaks are
+    // measurements, and s changes little near the balance.
+    std::vector<std::pair<double, std::vector<int>>> cand;
+    double best_err = -1.0;
+    for (int a = 1; a <= capacity; ++a) {
+        const int b = std::min(std::max(static_cast<int>(std::lround(a / want)), 1),
+            capacity);
+        const double err = std::fabs(std::log(static_cast<double>(a) / b / want));
+        cand.push_back(std::make_pair(err, std::vector<int>({a, b})));
+        if (best_err < 0.0 || err < best_err) best_err = err;
+    }
+    const double accept = std::max(best_err, kRatioSlack);
+    int shortest = 0;
+    for (const auto &c : cand)
+        if (c.first <= accept && (shortest == 0 || c.second[0] + c.second[1] < shortest)) {
+            shortest = c.second[0] + c.second[1];
+            best = c.second;
+        }
+    return issue_reduce_counts(best);
+}
+
+double issue_sharing_degree(double peak_a, double peak_b, const IssuePoint &p)
+{
+    const double ca = p.a / peak_a, cb = p.b / peak_b;
+    const double ind = std::max(ca, cb), sh = ca + cb;
+    return sh > ind ? (p.cycles - ind) / (sh - ind) : 0.0;
+}
+
+bool issue_occupancy_fits(double peak_a, double peak_b,
+    const std::vector<IssuePoint> &points, double tolerance)
+{
+    // Lines u x + v y = w bounding the feasible (a_A, a_B): the box
+    // [0, 1/P_A] x [0, 1/P_B] and, per point, the band of a_A n_A + a_B n_B.
+    // The region is convex and bounded, so it is empty unless one of the
+    // intersections of two lines lies in it.
+    struct Line { double u, v, w; };
+    std::vector<Line> lines = {{1, 0, 0}, {1, 0, 1.0 / peak_a}, {0, 1, 0},
+        {0, 1, 1.0 / peak_b}};
+    std::vector<std::pair<double, double>> band; // per point: [low, high]
+    for (const IssuePoint &p : points) {
+        const double ind = std::max(p.a / peak_a, p.b / peak_b);
+        const double low = p.cycles > ind * (1.0 + tolerance)
+            ? p.cycles * (1.0 - tolerance) : -1e300;
+        band.push_back(std::make_pair(low, p.cycles * (1.0 + tolerance)));
+        if (low > -1e300) lines.push_back({double(p.a), double(p.b), low});
+        lines.push_back({double(p.a), double(p.b), band.back().second});
+    }
+    auto inside = [&](double x, double y) {
+        const double e = 1e-9;
+        if (x < -e || y < -e || x > 1.0 / peak_a + e || y > 1.0 / peak_b + e) return false;
+        for (size_t i = 0; i < points.size(); ++i) {
+            const double t = points[i].a * x + points[i].b * y;
+            if (t < band[i].first - e * (1 + std::fabs(t)) ||
+                t > band[i].second + e * (1 + std::fabs(t)))
+                return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < lines.size(); ++i)
+        for (size_t j = i + 1; j < lines.size(); ++j) {
+            const Line &p = lines[i], &q = lines[j];
+            const double det = p.u * q.v - p.v * q.u;
+            if (std::fabs(det) < 1e-12) continue;
+            if (inside((p.w * q.v - p.v * q.w) / det, (p.u * q.w - p.w * q.u) / det))
+                return true;
+        }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Measurement.
 // ---------------------------------------------------------------------------
@@ -437,7 +565,7 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
     }
 
     // Run-time assembly of the mixed kernels: entry and exit from the
-    // empty-body kernels, checked word by word against assembled kernels of
+    // empty-body kernels, checked byte by byte against assembled kernels of
     // every mix before it is used.
     std::map<std::string, size_t> class_index;
     for (size_t i = 0; i < input.class_count; ++i) class_index[input.classes[i].name] = i;
@@ -446,37 +574,41 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
     std::string jit_note = input.jit == nullptr || !issue_jit_supported()
         ? "assembled grid: no run-time assembly on this architecture"
         : "assembled grid: CPUFB_ISSUE_NO_JIT set";
-    std::vector<uint32_t> jit_entry[3], jit_exit[3];
-    bool jit_template[3] = {false, false, false};
+    std::vector<std::vector<IssueCode>> encodings;
+    IssueCode jit_entry[2][4], jit_exit[2][4];
+    bool jit_template[2][4] = {};
     if (jit) {
-        IssueKernelFn templates[3] = {input.jit->tpl_normal,
-            input.jit->tpl_normal_sve, input.jit->tpl_streaming};
-        for (int t = 0; t < 3; ++t) {
-            const uint32_t *words = nullptr;
-            std::memcpy(&words, &templates[t], sizeof(words));
-            jit_template[t] = templates[t] != nullptr &&
-                issue_jit_split_template(words, 4096, &jit_entry[t], &jit_exit[t]);
-        }
+        for (size_t i = 0; i < input.class_count; ++i)
+            encodings.push_back(issue_jit_decode(input.jit->encodings[i]));
+        for (int m = 0; m < 2; ++m)
+            for (int t = 0; t < 4; ++t) {
+                const IssueKernelFn fn = input.jit->templates[m][t];
+                const uint8_t *code = nullptr;
+                std::memcpy(&code, &fn, sizeof(code));
+                jit_template[m][t] = fn != nullptr &&
+                    issue_jit_split_template(code, 4096, &jit_entry[m][t], &jit_exit[m][t]);
+            }
     }
-    // The words of the kernel of `counts` for the classes of `mix`; empty
-    // when the mix's mode has no template.
-    auto jit_words = [&](const IssueMix &mix, const std::vector<int> &counts,
-                         bool blocked) {
+    // The code of the kernel of `counts` for the classes of `mix`; empty when
+    // the mix's mode and set-up have no template.
+    auto jit_code = [&](const IssueMix &mix, const std::vector<int> &counts,
+                        bool blocked) {
         std::vector<int> banks;
-        std::vector<const uint32_t *> encodings;
+        std::vector<const std::vector<IssueCode> *> enc;
         int mode = ISSUE_MODE_NORMAL, attr = 0;
         for (int c = 0; c < mix.class_count; ++c) {
-            const IssueClass &info = input.classes[class_index[mix.classes[c]]];
-            banks.push_back(info.bank);
-            encodings.push_back(input.jit->encodings[class_index[mix.classes[c]]]);
-            mode = info.mode;
-            attr |= info.attr;
+            const size_t i = class_index[mix.classes[c]];
+            banks.push_back(input.classes[i].bank);
+            enc.push_back(&encodings[i]);
+            mode = input.classes[i].mode;
+            attr = std::max(attr, input.classes[i].attr);
         }
-        const int t = mode == ISSUE_MODE_STREAMING ? 2 : (attr ? 1 : 0);
-        if (!jit_template[t]) return std::vector<uint32_t>();
-        return issue_jit_kernel(jit_entry[t],
-            issue_jit_body(encodings, issue_jit_partition(banks, counts), counts, blocked),
-            jit_exit[t]);
+        if (mode < 0 || mode > 1 || attr < 0 || attr > 3 || !jit_template[mode][attr])
+            return IssueCode();
+        return issue_jit_kernel(jit_entry[mode][attr],
+            issue_jit_body(enc, issue_jit_partition(input.jit->layout, banks, counts),
+                counts, blocked),
+            jit_exit[mode][attr]);
     };
     if (jit) {
         size_t checked = 0;
@@ -492,13 +624,11 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                 for (int blocked = 0; blocked < 2 && jit; ++blocked) {
                     const IssueKernelFn fn = blocked ? kernel.blocked : kernel.interleaved;
                     if (fn == nullptr) continue;
-                    const uint32_t *words = nullptr;
-                    std::memcpy(&words, &fn, sizeof(words));
-                    std::vector<uint32_t> assembled;
-                    const std::vector<uint32_t> built = jit_words(mix, counts, blocked != 0);
-                    if (built.empty()) continue; // mode without a template
-                    if (!issue_jit_read_kernel(words, built.size() + 16, &assembled) ||
-                        assembled != built) {
+                    const IssueCode built = jit_code(mix, counts, blocked != 0);
+                    if (built.empty()) continue; // set-up without a template
+                    const uint8_t *code = nullptr;
+                    std::memcpy(&code, &fn, sizeof(code));
+                    if (std::memcmp(code, built.data(), built.size()) != 0) {
                         jit = false;
                         std::string ratio;
                         for (int c : counts) ratio += (ratio.empty() ? "" : ":") + std::to_string(c);
@@ -512,7 +642,8 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
         }
         if (jit)
             jit_note = "run-time assembled, any pattern up to " +
-                std::to_string(kJitCapacity) + " per class (" +
+                std::to_string(kJitCapacity) + " per class, " +
+                std::to_string(kCoexCapacity) + " for coexistence (" +
                 std::to_string(checked) + " kernels identical to the assembled ones)";
     }
     IssueJitArena arena;
@@ -572,7 +703,7 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
         }
         std::vector<int> box;
         bool truncated = false;
-        const std::vector<int> start = issue_peak_pattern(peaks,
+        const std::vector<int> peak_start = issue_peak_pattern(peaks,
             jit ? kJitCapacity : 1 << 20, kNoiseTolerance, &box, &truncated);
         std::map<std::vector<int>, const IssueMixKernel *> grid;
         for (size_t e = 0; e < mix.kernel_count; ++e) {
@@ -580,6 +711,15 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
             grid[issue_reduce_counts(std::vector<int>(kernel.counts,
                 kernel.counts + nk))] = &kernel;
         }
+        // The patterns of the box that can run; without run-time assembly
+        // only the grid's, and the search starts at the one nearest in shares
+        // to the peak pattern when that is not in the grid.
+        std::vector<std::vector<int>> patterns;
+        for (const std::vector<int> &c : issue_box_patterns(box))
+            if (jit || grid.count(c)) patterns.push_back(c);
+        const std::vector<int> start = jit || patterns.empty() ||
+                grid.count(issue_reduce_counts(peak_start))
+            ? peak_start : issue_nearest_pattern(patterns, peak_start);
         std::map<std::vector<int>, double> value_of, interleaved_of, blocked_of;
         auto ipc_of = [&](IssueKernelFn fn, int n) {
             if (fn == nullptr) return 0.0;
@@ -594,15 +734,14 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
             for (int c : counts) n += c;
             IssueKernelFn il = nullptr, bl = nullptr;
             if (jit) {
-                il = arena.install(jit_words(mix, counts, false));
-                if (nk == 2) bl = arena.install(jit_words(mix, counts, true));
+                il = arena.install(jit_code(mix, counts, false));
+                if (nk == 2) bl = arena.install(jit_code(mix, counts, true));
             } else {
                 std::map<std::vector<int>, const IssueMixKernel *>::const_iterator
                     kernel = grid.find(counts);
-                if (kernel != grid.end()) {
-                    il = kernel->second->interleaved;
-                    bl = kernel->second->blocked;
-                }
+                if (kernel == grid.end()) return 0.0; // not in the grid: not run
+                il = kernel->second->interleaved;
+                bl = kernel->second->blocked;
             }
             const double vi = ipc_of(il, n), vb = ipc_of(bl, n);
             interleaved_of[counts] = vi;
@@ -612,9 +751,8 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
         };
         const IssueBoxResult first = search_box_maximum(start, box, measured,
             kNoiseTolerance);
-        std::vector<std::vector<int>> patterns;
-        for (const std::vector<int> &c : issue_box_patterns(box))
-            if (jit || grid.count(c)) patterns.push_back(c);
+        const size_t first_runs = value_of.size();
+        const double margin = issue_near_margin(first.value, kNearCeiling, kNearShare);
         std::vector<std::vector<double>> shares;
         std::vector<double> values;
         for (const std::vector<int> &c : patterns) {
@@ -628,7 +766,7 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
         }
         const IssueBands bands = map_mix_ratios(shares, peaks, values,
             [&](size_t i) { return measured(patterns[i]); }, first.value,
-            kNoiseTolerance, kNearCeiling, kNoiseTolerance);
+            kNoiseTolerance, margin, kNoiseTolerance);
         const double ceiling = bands.ceiling;
 
         auto counts_text = [](const std::vector<int> &counts) {
@@ -653,9 +791,9 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                 counts_text(start) + ", box " + box_text +
                 (truncated ? " cut at " + std::to_string(kJitCapacity) : std::string()) +
                 ", step one " + format_double(first.value, 2) + " after " +
-                std::to_string(first.evaluations) + " patterns); at " +
+                std::to_string(first_runs) + " patterns); at " +
                 format_double(ceiling, 2) + ": " + list_text(bands.at_ceiling) +
-                "; >= " + format_double(ceiling - kNearCeiling, 2) + ": " +
+                "; >= " + format_double(ceiling - margin, 2) + ": " +
                 list_text(bands.near) + " (" + std::to_string(value_of.size()) +
                 " of " + std::to_string(patterns.size()) + " patterns run)"
             : "-";
@@ -676,7 +814,8 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
             if (blocking)
                 verdict = std::string("shared and blocking: every mix issues "
                                       "slower than ") +
-                    (peak_a >= peak_b ? name_a : name_b) + " alone";
+                    (peak_a >= peak_b ? name_a : name_b) + " alone (" +
+                    format_double(peak_max, 2) + ")";
             if (!blocking && !best.empty()) {
                 const double vi = interleaved_of[best], vb = blocked_of[best];
                 const double gap = std::max(vi, vb) > 0.0
@@ -695,14 +834,105 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                 verdict += std::string("; ") + (peak_a < peak_b ? name_a : name_b) +
                     " peaks at " + format_double(smaller, 2) +
                     " alone, so its own path, not the issue ports, bounds this row";
-            DeferredRow row = {mix.label, names, format_double(joint, 2), frontier,
-                verdict, joint, true, sharing.sharing == ISSUE_SHARED, blocking};
+            DeferredRow row = {mix.label, names,
+                ceiling > 0.0 ? format_double(ceiling, 2) : "-", frontier,
+                verdict, ceiling, true, sharing.sharing == ISSUE_SHARED, blocking};
             rows.push_back(row);
-            // Preserve the SME anchor's measured pure rate; maximizing total
-            // IPC alone can select a mix that slows the main computation.
-            // Scan every interleaved ratio: anchor retention need not be unimodal.
-            if (state[0]->info->bank == ISSUE_BANK_ZA ||
-                state[0]->info->bank == ISSUE_BANK_ZA64) {
+            // Coexistence (issue_probe.hpp): the balanced pattern P_A : P_B
+            // and one with twice the share of a class, interleaved and in
+            // blocks; without run-time assembly the grid patterns nearest
+            // to them.
+            {
+                std::vector<int> bal = issue_balanced_pattern(peak_a, peak_b,
+                    kCoexCapacity);
+                std::vector<int> off = issue_reduce_counts(2 * bal[0] <= kCoexCapacity
+                    ? std::vector<int>({2 * bal[0], bal[1]})
+                    : std::vector<int>({bal[0], 2 * bal[1]}));
+                std::string grid_note;
+                bool off_balance = false;
+                if (!jit) {
+                    std::vector<std::vector<int>> all;
+                    for (const auto &entry : grid) all.push_back(entry.first);
+                    const std::vector<int> want = bal;
+                    bal = issue_nearest_pattern(all, bal);
+                    off = issue_nearest_pattern(all, off);
+                    if (bal != want) {
+                        grid_note = " (grid pattern nearest to " + counts_text(want) + ")";
+                        // Far from P_A : P_B one class saturates first and
+                        // hides the other: s reads 0 whatever the sharing.
+                        off_balance = std::fabs(std::log(static_cast<double>(bal[0]) *
+                            want[1] / (static_cast<double>(bal[1]) * want[0]))) > kGridSlack;
+                    }
+                }
+                measured(bal);
+                if (off != bal) measured(off);
+                auto point = [&](const std::vector<int> &c,
+                                 std::map<std::vector<int>, double> &ipc) {
+                    const double v = ipc.count(c) ? ipc[c] : 0.0;
+                    IssuePoint p = {c[0], c[1], v > 0.0 ? (c[0] + c[1]) / v : 0.0};
+                    return p;
+                };
+                const IssuePoint pi = point(bal, interleaved_of);
+                const IssuePoint pb = point(bal, blocked_of);
+                const IssuePoint po = point(off, interleaved_of);
+                std::string frontier_c = "-", verdict_c = "not measured";
+                std::string ipc_c = "-";
+                if (pi.cycles > 0.0) {
+                    const double s_il = issue_sharing_degree(peak_a, peak_b, pi);
+                    const double s_bl = pb.cycles > 0.0
+                        ? issue_sharing_degree(peak_a, peak_b, pb) : -1.0;
+                    std::vector<IssuePoint> pts(1, pi);
+                    if (off != bal && po.cycles > 0.0) pts.push_back(po);
+                    const bool fits = issue_occupancy_fits(peak_a, peak_b, pts, kCoexFit);
+                    ipc_c = format_double((pi.a + pi.b) / pi.cycles, 2);
+                    frontier_c = "s = " + format_double(s_il, 2) + " at " + classes_text +
+                        " = " + counts_text(bal) + grid_note +
+                        (s_bl >= 0.0 ? " (blocks " + format_double(s_bl, 2) + ")" : "") +
+                        (pts.size() > 1 ? ", " + format_double(
+                            issue_sharing_degree(peak_a, peak_b, po), 2) + " at " +
+                            counts_text(off) : std::string()) +
+                        "; per class " + format_double(pi.a / pi.cycles, 2) + " / " +
+                        format_double(pi.b / pi.cycles, 2) + " IPC";
+                    if (off_balance) {
+                        verdict_c = "not determined: the balanced pattern is outside the "
+                                    "assembled grid and needs run-time assembly";
+                    } else if (!fits || s_il > 1.0 + kCoexFit) {
+                        verdict_c = "nonlinear: no fixed sharing of one resource explains " +
+                            counts_text(bal) + (pts.size() > 1 ? " and " + counts_text(off)
+                                : std::string());
+                        // Every class the mix holds below 90% of its peak.
+                        const double ra = pi.a / pi.cycles / peak_a;
+                        const double rb = pi.b / pi.cycles / peak_b;
+                        std::string slow;
+                        if (ra < 0.9) slow = std::string(name_a) + " at " + format_percent(ra);
+                        if (rb < 0.9)
+                            slow += (slow.empty() ? "" : ", ") + std::string(name_b) +
+                                " at " + format_percent(rb);
+                        if (!slow.empty())
+                            verdict_c += "; " + slow + " of its peak in the balanced mix";
+                    } else if (s_il <= kSeparate) {
+                        verdict_c = "separate resources";
+                    } else if (s_il >= kSame) {
+                        verdict_c = "one shared resource";
+                    } else {
+                        verdict_c = "partly shared resources";
+                    }
+                    if (s_bl >= 0.0 && std::fabs(s_bl - s_il) > kOrderGap)
+                        verdict_c += "; order matters: blocks read s = " +
+                            format_double(s_bl, 2);
+                }
+                DeferredRow coex_row = {std::string(mix.label) + " coexistence", names,
+                    ipc_c, frontier_c, verdict_c, 0.0, true, false, false};
+                rows.push_back(coex_row);
+            }
+            // Preserve the matrix anchor's measured pure rate (SME, AMX);
+            // maximizing total IPC alone can select a mix that slows the main
+            // computation.  Scan every interleaved ratio: anchor retention
+            // need not be unimodal.
+            const auto is_tile = [](int bank) {
+                return bank == ISSUE_BANK_ZA || bank == ISSUE_BANK_ZA64;
+            };
+            if (is_tile(state[0]->info->bank) && !is_tile(state[1]->info->bank)) {
                 double best_ratio = 0.0, anchor_ipc = 0.0, companion_ipc = 0.0;
                 int best_a = 0, best_b = 0;
                 for (size_t k = 0; k < mix.kernel_count; ++k) {
@@ -719,7 +949,7 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                         anchor_ipc = rate_a; companion_ipc = b * repeats / cycles;
                     }
                 }
-                add_row(table, std::string(mix.label) + " anchored", names,
+                DeferredRow anchor_row = {std::string(mix.label) + " anchored", names,
                     best_a ? format_double(anchor_ipc + companion_ipc, 4) : "-",
                     best_a ? std::to_string(best_a) + ":" + std::to_string(best_b) +
                         "; anchor=" + format_double(anchor_ipc, 4) +
@@ -728,7 +958,9 @@ bool run_issue_probe(const IssueProbeInput &input, int cpu,
                              "anchor IPC; full interleaved grid, L1-hot operands"
                            : "not available: no ratio keeps the anchor within 97% "
                              "of its pure rate (the companion's own path is the "
-                             "limit)");
+                             "limit)",
+                    0.0, true, false, false};
+                rows.push_back(anchor_row);
             }
         } else {
             std::string verdict;

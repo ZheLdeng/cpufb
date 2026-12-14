@@ -12,6 +12,13 @@
  *   ISSUE_SLOT_DEFAULT slot, cls a class alone in its bank
  *   ISSUE_SPLIT_VEC major, minor two vector classes sharing the bank
  *   ISSUE_SPLIT_VEC3             three vector classes sharing the bank
+ *   ISSUE_ZA_CHAINS              tiles of the ZA bank (two tile classes of a
+ *                                pair take half of them each)
+ *   ISSUE_ENC_RECORD cls, bank, idx
+ *                                one record of the run-time assembly table:
+ *                                ".byte n, 0, 0, 0" and the n bytes of the
+ *                                instruction on chain idx, n = 0 without one
+ *   ISSUE_JIT_LABEL name         a global data label
  *   ISSUE_HALF_/FULL_{VEC,GPR,ZA} chain counts of the two pure kernels
  *   ISSUE_COMBINE_ATTR2 A, B / ISSUE_COMBINE_ATTR3 A, B, C
  *                                set issue_attr from the classes' attributes
@@ -65,6 +72,10 @@
         .else
             ISSUE_SPLIT_VEC B, A
         .endif
+    .endif
+    .if (ISSUE_BANK_\A == ISSUE_BANK_ZA) && (ISSUE_BANK_\B == ISSUE_BANK_ZA)
+        ISSUE_SET_SLOT A, 0, (ISSUE_ZA_CHAINS/2)
+        ISSUE_SET_SLOT B, (ISSUE_ZA_CHAINS/2), (ISSUE_ZA_CHAINS/2)
     .endif
 .endm
 
@@ -272,5 +283,37 @@
 #undef ISSUE_TRIPLE
 #undef ISSUE_RATIO_ARGS
 #undef ISSUE_TRIPLE_ARGS
+
+/* ----- run-time assembly (common/issue/issue_jit.cpp) --------------------
+ * issue_enc_<class>: for each chain index 0..31 of the class's bank, the
+ * instruction ISSUE_EMIT emits for it in the kernels above, as a record of a
+ * four-byte header (length, 0, 0, 0) and the instruction bytes.  A mixed
+ * kernel of any pattern is these instructions in the order the pattern and
+ * the register rotation give, between the entry and the exit of an
+ * empty-body kernel issue_tpl_<mode>_<attr> (ISSUE_JIT_TEMPLATE). */
+
+.macro ISSUE_ENC_TABLE cls
+    .p2align 2
+    ISSUE_JIT_LABEL issue_enc_\cls
+    .set issue_enc_i, 0
+    .rept 32
+        ISSUE_ENC_RECORD \cls, ISSUE_BANK_\cls, issue_enc_i
+        .set issue_enc_i, issue_enc_i + 1
+    .endr
+.endm
+
+.macro ISSUE_JIT_TEMPLATE mode, attr
+    ISSUE_KERNEL_BEGIN issue_tpl_\mode\()_\attr, \mode, \attr
+    ISSUE_KERNEL_END \mode, \attr
+.endm
+
+#define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature) \
+    ISSUE_ENC_TABLE name
+#define ISSUE_PAIR(A, B, label)
+#define ISSUE_TRIPLE(A, B, C, label)
+#include "issue_classes.def"
+#undef ISSUE_CLASS
+#undef ISSUE_PAIR
+#undef ISSUE_TRIPLE
 
 #endif

@@ -7,7 +7,10 @@
 //
 //     namespace { bool issue_feature_available(const char *feature); }
 //
-// and has the kernel directory on its include path for issue_classes.def.
+// and, where kernels can be assembled at run time, ISSUE_JIT_TEMPLATES (the
+// initialiser of IssueJitSpec::templates, its functions declared) and
+// ISSUE_JIT_LAYOUT (the initialiser of IssueJitLayout); it has the kernel
+// directory on its include path for issue_classes.def.
 
 #include "issue/issue_kernels.hpp"
 #include "issue/issue_layout.h"
@@ -90,14 +93,48 @@ const cpufb::IssueMix kIssueMixes[] = {
 
 } // namespace
 
+#ifdef ISSUE_JIT_LAYOUT
+// Run-time assembly: the per-class encoding tables _ISSUE_.S emits after the
+// kernels (common/issue/issue_asm.h).
+extern "C"
+{
+#define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature)        \
+    extern const unsigned char issue_enc_##name[];
+#define ISSUE_PAIR(A, B, label)
+#define ISSUE_TRIPLE(A, B, C, label)
+#include "issue_classes.def"
+#undef ISSUE_CLASS
+#undef ISSUE_PAIR
+#undef ISSUE_TRIPLE
+}
+
+namespace {
+
+const unsigned char *const kIssueEncodings[] = {
+#define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature)        \
+    issue_enc_##name,
+#define ISSUE_PAIR(A, B, label)
+#define ISSUE_TRIPLE(A, B, C, label)
+#include "issue_classes.def"
+#undef ISSUE_CLASS
+#undef ISSUE_PAIR
+#undef ISSUE_TRIPLE
+};
+
+const cpufb::IssueJitSpec kIssueJitSpec = {kIssueEncodings, ISSUE_JIT_TEMPLATES,
+    ISSUE_JIT_LAYOUT};
+
+} // namespace
+#endif
+
 const cpufb::IssueProbeInput &cpufb::issue_probe_input()
 {
     static const IssueProbeInput input = {kIssueClasses,
         sizeof(kIssueClasses) / sizeof(kIssueClasses[0]), kIssueMixes,
         sizeof(kIssueMixes) / sizeof(kIssueMixes[0]), ISSUE_PURE_BODY,
         issue_feature_available,
-#ifdef ISSUE_JIT_SPEC
-        &ISSUE_JIT_SPEC
+#ifdef ISSUE_JIT_LAYOUT
+        &kIssueJitSpec
 #else
         nullptr
 #endif

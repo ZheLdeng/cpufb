@@ -19,37 +19,38 @@
 // that no instruction waits for another, and loop control is under one
 // percent of the body.  Cycles are counted with the hardware counter around
 // the kernel; when that is unavailable they are elapsed time times a clock.
+// Where the kernels can be assembled at run time (issue_jit.hpp), a mix of
+// any pattern is measured; otherwise the patterns of the assembled grid.
 //
-// For a pair (A, B) the probe measures the total IPC T(x) of a stream whose
-// fraction of class-A instructions is x, on the Farey grid of small-integer
-// ratios.  T is unimodal in x on every core measured: to the left of its
-// maximum the stream is B-bound, to the right A-bound.  The maximum is found
-// with a golden-section (Fibonacci) search, which needs O(log n) kernel runs
-// instead of the whole grid, and the near-optimal interval is the set of
-// ratios whose IPC is within epsilon of the maximum, found by bisection on
-// either side.  The maximum T* against the pure peaks P_A and P_B tells how
-// the classes share the core: T* ~ max(P_A, P_B) means one shared set of
-// issue ports, T* ~ P_A + P_B means independent ones, and anything between is
-// a shared budget of P_A + P_B - T* instructions per cycle.
-//
-// Where the mixed kernels can be assembled at run time (ARM64, see
-// issue_jit.hpp), a mix of two or three classes is measured in two steps over
-// integer patterns c, c_i instructions of class i per pattern, of any size:
+// Mix ratios.  A mix of two or three classes is measured in two steps over
+// integer patterns c, c_i instructions of class i per pattern.
 //
 // First step, the ceiling W.  From the pattern c_i = round(P_i) that joins
-// every class at its own peak, move one instruction at a time (c_i +/- 1) to
-// the fastest neighbour while it gains more than the noise tolerance, inside
-// the box 1 <= c_i <= ceil(P_i): a class cannot issue more than its peak per
-// cycle.  W is the highest total IPC run.
+// every class at its own peak P_i, move one instruction at a time (c_i +/- 1)
+// to the fastest neighbour while it gains more than the noise tolerance,
+// inside the box 1 <= c_i <= ceil(P_i): a class cannot issue more than its
+// peak per cycle.  W is the highest total IPC run.
 //
 // Second step, the map.  A pattern with shares x_i = c_i / sum(c) reaches a
 // total t only if x_i * t <= P_i for every class.  Every pattern of the box
 // that passes this at t = W - 0.5 is run (patterns run before are reused) and
 // reported in two bands: within the noise tolerance of W, and within 0.5 IPC
-// of it.  The test is necessary, not sufficient; the bands come from
-// measurements only, a pattern above W raises W, and no unimodality is
-// assumed.  Without run-time assembly the same steps use the patterns of the
-// assembled grid only.
+// of it (10% of W when that is smaller).  The test is necessary, not
+// sufficient; the bands come from measurements only, and a pattern above W
+// raises W.
+//
+// Coexistence.  For a pair (A, B), a stream of n_A and n_B instructions takes
+// at least C_ind = max(n_A / P_A, n_B / P_B) cycles when the classes use
+// separate resources and C_sh = n_A / P_A + n_B / P_B when they use the same
+// one; the sharing degree of a measured C is s = (C - C_ind) / (C_sh - C_ind),
+// 0 for separate resources and 1 for the same one.  It is measured at the
+// balanced pattern n_A : n_B = P_A : P_B, where both bounds are furthest
+// apart (C_sh = 2 C_ind), interleaved and in blocks.  A second pattern with
+// twice the share of one class checks the reading: a fixed sharing means
+// C = max(n_A / P_A, n_B / P_B, a_A n_A + a_B n_B) at both patterns for some
+// occupancy 0 <= a_i <= 1 / P_i of the shared resource; when no such a_i
+// fits, or s > 1, the classes interact in a way a fixed sharing does not
+// explain (one stalls or switches off a resource of the other).
 
 namespace cpufb {
 
@@ -59,31 +60,43 @@ struct IssueClass
 {
     const char *name;        // token used in symbols and mix definitions
     const char *instruction; // display form of the instruction
-    const char *unit;        // "ALU", "FSU", "LSU", "SME"
+    const char *unit;        // "ALU", "FSU", "LSU", "SME", "AMX"
     int bank;                // ISSUE_BANK_*
     int mode;                // ISSUE_MODE_*
     const char *feature;     // runtime feature token, "" when always present
     IssueKernelFn pure_half; // rotating over half of the class's registers
     IssueKernelFn pure_full; // rotating over all of them
-    int attr;                // architecture attribute (ARM64: SVE set-up)
+    int attr;                // kernel set-up (ARM64: SVE; x86-64: register width, AMX)
+};
+
+// Register partition of the architecture's _ISSUE_.S, for run-time assembly:
+// chain base and count of a class alone in its bank, of two and of three
+// vector classes.  Two tile classes take half of the tiles each.
+struct IssueJitLayout
+{
+    int vec_base, vec_chains;
+    int gpr_chains, za_chains, za64_chains;
+    int major_base, major_chains, minor_base, minor_chains;
+    int triple_base[3], triple_chains[3];
 };
 
 // What run-time assembly needs from the architecture: for every class, in
-// the order of IssueProbeInput::classes, one encoded instruction for each
-// chain index 0..31 of its bank (as the assembler emits it into the
-// kernels), and kernels with an empty body whose entry and exit wrap a
-// run-time body.  nullptr where the architecture has none.
+// the order of IssueProbeInput::classes, its 32 instructions (one per chain
+// index, as the assembler emits them into the kernels, each a four-byte
+// header whose first byte is the length, then the bytes; length 0 where the
+// bank has no register); kernels with an
+// empty body whose entry and exit wrap a run-time body, per mode and kernel
+// attribute (nullptr where the architecture has none); the partition.
 struct IssueJitSpec
 {
-    const uint32_t *const *encodings;
-    IssueKernelFn tpl_normal;     // normal mode, no SVE set-up
-    IssueKernelFn tpl_normal_sve; // normal mode with predicates and zeroed Z
-    IssueKernelFn tpl_streaming;  // streaming mode
+    const unsigned char *const *encodings;
+    IssueKernelFn templates[2][4];
+    IssueJitLayout layout;
 };
 
 struct IssueMixKernel
 {
-    int counts[3];            // instructions of each class in one pattern
+    int counts[3];             // instructions of each class in one pattern
     IssueKernelFn interleaved; // classes evenly interleaved
     IssueKernelFn blocked;     // runs of one class, nullptr for triples
 };
@@ -112,28 +125,6 @@ struct IssueProbeInput
 // Analysis, independent of any hardware (unit-tested in tests/).
 // ---------------------------------------------------------------------------
 
-struct IssueSearchResult
-{
-    size_t best;    // the evaluated candidate with the largest value
-    double value;   // that value: the largest observed, not a proven optimum
-    size_t low;     // first candidate with value >= (1 - epsilon) * value
-    size_t high;    // last such candidate
-    int evaluations;
-};
-
-// Maximum of a unimodal function over candidates 0 .. count-1, ordered along
-// the mixing fraction.  evaluate(i) is called at most once per candidate;
-// two values within `tolerance` of each other count as equal, which keeps
-// measurement noise from steering the search.  The interval [low, high]
-// is read against the largest value observed over every candidate that was
-// run, the interval bisections included: if a bisection sample exceeds the
-// bracket's maximum, the maximum moves and the interval is redone.  With a
-// function that is not unimodal the result is still the best of what was
-// sampled, not a guarantee about the candidates never run.
-IssueSearchResult search_unimodal_maximum(size_t count,
-    const std::function<double(size_t)> &evaluate, double tolerance,
-    double epsilon);
-
 enum IssueSharing { ISSUE_SHARED, ISSUE_INDEPENDENT, ISSUE_PARTIAL };
 
 struct IssueVerdict
@@ -147,12 +138,6 @@ struct IssueVerdict
 IssueVerdict classify_joint_ceiling(double peak_a, double peak_b, double joint);
 std::string describe_issue_verdict(const IssueVerdict &verdict);
 
-// Candidates whose instruction shares are nearest (L1 distance) to the
-// peak-proportional mix, best first.
-std::vector<size_t> nearest_proportional_mixes(
-    const std::vector<std::vector<int>> &counts,
-    const std::vector<double> &peaks, size_t take);
-
 // Counts divided by their greatest common divisor: 2:2 and 1:1 are one
 // pattern.
 std::vector<int> issue_reduce_counts(const std::vector<int> &counts);
@@ -162,6 +147,15 @@ std::vector<int> issue_reduce_counts(const std::vector<int> &counts);
 // c_i = round(P_i) inside the box.
 std::vector<int> issue_peak_pattern(const std::vector<double> &peaks,
     int capacity, double noise, std::vector<int> *box, bool *truncated);
+
+// The band below the ceiling W: `margin` IPC, but at most `share` of W (a
+// slow mix keeps a positive band), never negative.
+double issue_near_margin(double ceiling, double margin, double share);
+
+// The pattern of `patterns` whose shares are nearest (L1) to those of
+// `target`; `target` itself when `patterns` is empty.
+std::vector<int> issue_nearest_pattern(
+    const std::vector<std::vector<int>> &patterns, const std::vector<int> &target);
 
 // Every reduced pattern of the box (each count 1 .. box[i], gcd 1).
 std::vector<std::vector<int>> issue_box_patterns(const std::vector<int> &box);
@@ -205,11 +199,26 @@ IssueBands map_mix_ratios(const std::vector<std::vector<double>> &shares,
     const std::function<double(size_t)> &evaluate, double ceiling,
     double noise, double margin, double slack);
 
-// Fraction of class A in a pattern of a A's and b B's.
-inline double issue_mix_fraction(int a, int b)
+// Coexistence (see the top of this file).  One measured pattern of a pair:
+// n_A and n_B instructions in `cycles` cycles.
+struct IssuePoint
 {
-    return static_cast<double>(a) / (a + b);
-}
+    int a, b;
+    double cycles;
+};
+
+// The pattern a:b nearest to P_A : P_B with a, b <= capacity, reduced.
+std::vector<int> issue_balanced_pattern(double peak_a, double peak_b, int capacity);
+
+// s = (C - C_ind) / (C_sh - C_ind) of one pattern.
+double issue_sharing_degree(double peak_a, double peak_b, const IssuePoint &p);
+
+// Whether occupancies 0 <= a_i <= 1 / P_i of one shared resource explain
+// every point within `tolerance` (relative): a point whose cycles exceed
+// max(n_A / P_A, n_B / P_B) is bound by the shared resource, the others only
+// bound it from above.
+bool issue_occupancy_fits(double peak_a, double peak_b,
+    const std::vector<IssuePoint> &points, double tolerance);
 
 // ---------------------------------------------------------------------------
 // Measurement.
@@ -226,9 +235,10 @@ struct IssueProbeOptions
 };
 
 // Runs the whole probe on `cpu` (the calling thread is pinned there) and
-// appends its rows to `table`: one row per available class, one per mix, and
-// a final row naming the cycle source.  The table has five columns: Item,
-// Classes, IPC, Frontier, Verdict.
+// appends its rows to `table`: one row per available class, per mix its
+// ratio row and, for pairs, its coexistence row, and final rows naming the
+// cycle source and the kernels.  The table has five columns: Item, Classes,
+// IPC, Frontier, Verdict.
 bool run_issue_probe(const IssueProbeInput &input, int cpu,
     const IssueProbeOptions &options, Table &table);
 

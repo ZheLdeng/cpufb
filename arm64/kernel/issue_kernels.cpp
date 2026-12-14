@@ -22,54 +22,30 @@ bool issue_feature_available(const char *feature)
 
 } // namespace
 
-// Run-time assembly: the per-class encoding tables and the empty-body
-// kernels arm64/asm/_ISSUE_.S emits after the kernels.
+// Run-time assembly: the empty-body kernels arm64/asm/_ISSUE_.S emits, per
+// mode (normal, streaming) and attribute (SVE set-up), and its partition.
 extern "C"
 {
-#define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature)        \
-    extern const uint32_t issue_enc_##name[32];
-#define ISSUE_PAIR(A, B, label)
-#define ISSUE_TRIPLE(A, B, C, label)
-#include "issue_classes.def"
-#undef ISSUE_CLASS
-#undef ISSUE_PAIR
-#undef ISSUE_TRIPLE
-    void CPUFB_SYSV_ABI issue_tpl_normal(void *, int64_t);
+    void CPUFB_SYSV_ABI issue_tpl_0_0(void *, int64_t);
 #if defined(_SVE_) || defined(_SME_)
-    void CPUFB_SYSV_ABI issue_tpl_normal_sve(void *, int64_t);
+    void CPUFB_SYSV_ABI issue_tpl_0_1(void *, int64_t);
+#define ISSUE_TPL_0_1 issue_tpl_0_1
+#else
+#define ISSUE_TPL_0_1 nullptr
 #endif
 #ifdef _SME_
-    void CPUFB_SYSV_ABI issue_tpl_streaming(void *, int64_t);
+    void CPUFB_SYSV_ABI issue_tpl_1_1(void *, int64_t);
+#define ISSUE_TPL_1_1 issue_tpl_1_1
+#else
+#define ISSUE_TPL_1_1 nullptr
 #endif
 }
 
-namespace {
-
-const uint32_t *const kIssueEncodings[] = {
-#define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature)        \
-    issue_enc_##name,
-#define ISSUE_PAIR(A, B, label)
-#define ISSUE_TRIPLE(A, B, C, label)
-#include "issue_classes.def"
-#undef ISSUE_CLASS
-#undef ISSUE_PAIR
-#undef ISSUE_TRIPLE
-};
-
-const cpufb::IssueJitSpec kIssueJitSpec = {kIssueEncodings, issue_tpl_normal,
-#if defined(_SVE_) || defined(_SME_)
-    issue_tpl_normal_sve,
-#else
-    nullptr,
-#endif
-#ifdef _SME_
-    issue_tpl_streaming
-#else
-    nullptr
-#endif
-};
-
-} // namespace
-
-#define ISSUE_JIT_SPEC kIssueJitSpec
+#define ISSUE_JIT_TEMPLATES                                                    \
+    {{issue_tpl_0_0, ISSUE_TPL_0_1, nullptr, nullptr},                         \
+        {nullptr, ISSUE_TPL_1_1, nullptr, nullptr}}
+// Vectors v8-v23 alone, general x9-x15/x19-x27 (16), ZA 4, ZA64 8; two vector
+// classes v8-v23 and v24-v31; three v8, v16, v24, eight each.
+#define ISSUE_JIT_LAYOUT                                                       \
+    {8, 16, 16, 4, 8, 8, 16, 24, 8, {8, 16, 24}, {8, 8, 8}}
 #include "issue/issue_kernel_tables.inc"

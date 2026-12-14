@@ -1,6 +1,6 @@
 // Unit tests for the issue-probe analysis: the sharing verdict, the two
 // steps of a mix (the box search of the ceiling and the map of the patterns
-// near it), and the run-time assembly of mixed kernels.
+// near it), coexistence, and the run-time assembly of mixed kernels.
 // No hardware is involved; the "measurements" are synthetic curves built from
 // the resource model the probe assumes.
 
@@ -59,6 +59,25 @@ void test_box_and_start()
     check(issue_reduce_counts({4, 2}) == std::vector<int>({2, 1}), "4:2 is 2:1");
     check(issue_box_patterns({4, 3}).size() == 9, "the 4x3 box holds nine patterns");
     check(issue_box_patterns({2, 2, 2}).size() == 7, "the 2x2x2 box holds seven");
+}
+
+void test_margin_and_grid_start()
+{
+    check(std::fabs(issue_near_margin(5.0, 0.5, 0.1) - 0.5) < 1e-12, "0.5 at W = 5");
+    check(std::fabs(issue_near_margin(0.44, 0.5, 0.1) - 0.044) < 1e-12,
+        "10% of a slow ceiling, never negative");
+    check(issue_near_margin(0.0, 0.5, 0.1) == 0.0, "zero at no ceiling");
+    // An M4 Pro peak pattern 8:3:3 is outside the grid a + b + c <= 6.
+    std::vector<std::vector<int>> grid;
+    for (int a = 1; a <= 6; ++a)
+        for (int b = 1; a + b <= 6; ++b)
+            for (int c = 1; a + b + c <= 6; ++c)
+                if (issue_reduce_counts({a, b, c}) == std::vector<int>({a, b, c}))
+                    grid.push_back({a, b, c});
+    check(issue_nearest_pattern(grid, {8, 3, 3}) == std::vector<int>({3, 1, 1}),
+        "the grid start nearest to 8:3:3 is 3:1:1");
+    check(issue_nearest_pattern({}, {8, 3, 3}) == std::vector<int>({8, 3, 3}),
+        "no grid: the target itself");
 }
 
 void test_feasibility()
@@ -143,59 +162,127 @@ void test_triple_against_brute_force()
     check(bands.at_ceiling == at, "every pattern at the ceiling reported");
 }
 
+// Coexistence, from measurements of the pilot runs: s at the balanced
+// pattern, and whether one fixed sharing explains a second pattern.
+void test_coexistence()
+{
+    check(issue_balanced_pattern(2.0, 3.0, 64) == std::vector<int>({2, 3}), "2:3 for 2 and 3");
+    check(issue_balanced_pattern(0.0624, 1.999, 64) == std::vector<int>({1, 32}),
+        "an AMX product against 32 zmm FMAs");
+    check(issue_balanced_pattern(1.0, 2.0, 64) == std::vector<int>({1, 2}), "1:2");
+    check(issue_balanced_pattern(2.0, 2.93, 64) == std::vector<int>({2, 3}),
+        "2 against 2.93 stays 2:3, not 15:22");
+    // Zen 4: 256-bit FMA (2) + FADD (2), 1:1 in one cycle: separate.
+    const IssuePoint sep = {1, 1, 0.5};
+    check(std::fabs(issue_sharing_degree(2.0, 2.0, sep)) < 1e-12, "s = 0 for separate pipes");
+    // SVE + NEON fmla on one pair of pipes: 1:1 at 2 IPC, 2:1 at 2 IPC.
+    const IssuePoint same = {1, 1, 1.0}, same_off = {2, 1, 1.5};
+    check(std::fabs(issue_sharing_degree(2.0, 2.0, same) - 1.0) < 1e-12, "s = 1 for one pipe pair");
+    check(issue_occupancy_fits(2.0, 2.0, {same, same_off}, 0.02), "one shared resource fits");
+    // Zen 4 legacy mulps with dirty upper state (1 IPC) + ymm FMA (2): 1:2 in
+    // 2 cycles, 1:1 in 1.5: mulps takes two FMA slots, a fixed sharing.
+    check(issue_occupancy_fits(1.0, 2.0, {{1, 2, 2.0}, {1, 1, 1.5}}, 0.02),
+        "a double-cost class is still linear");
+    // Zen 4 shuffle (3) + FMA (2): 2:3 at 30.88 / 24, 4:3 at the FMA bound.
+    check(issue_occupancy_fits(2.0, 3.0, {{48, 72, 30.88}, {69, 51, 34.66}}, 0.02),
+        "partial sharing fits");
+    // Granite Rapids AMX (1/16) + zmm FMA (2): 1:32 in 32.02 cycles (s = 1),
+    // 2:32 in 32.09, at the AMX bound: no occupancy explains both.
+    const IssuePoint amx = {1, 32, 32.02}, amx_off = {2, 32, 32.09};
+    check(std::fabs(issue_sharing_degree(0.0624, 1.999, amx) - 1.0) < 0.01, "AMX reads s = 1");
+    check(!issue_occupancy_fits(0.0624, 1.999, {amx, amx_off}, 0.02),
+        "AMX closing an FMA port is nonlinear");
+    // Kunpeng 920F FP64 fmopa (1) + fmla (2): 1:2 in 2 cycles, 1:1 in 1.063.
+    check(!issue_occupancy_fits(1.0, 2.0, {{1, 2, 2.0}, {1, 1, 1.063}}, 0.02),
+        "FMOPA holding a vector pipe is nonlinear");
+    check(issue_occupancy_fits(2.0, 2.0, {sep, {2, 1, 1.0}}, 0.02), "separate pipes fit");
+    // At the probe's tolerance of 10%: Granite Rapids ymm FMA (2) + load (3),
+    // 2:3 in 1.163 cycles and 4:3 in 2.37 (FMA at its own peak, eight chains),
+    // fits; the AMX and FMOPA cases stay nonlinear.
+    check(issue_occupancy_fits(2.0, 3.0, {{2, 3, 1.163}, {4, 3, 2.37}}, 0.1),
+        "a class at its own peak losing 15% is not read as nonlinear");
+    check(!issue_occupancy_fits(0.0624, 1.999, {amx, amx_off}, 0.1), "AMX at 10%");
+    check(!issue_occupancy_fits(1.0, 2.0, {{1, 2, 2.0}, {1, 1, 1.063}}, 0.1), "FMOPA at 10%");
+    check(issue_balanced_pattern(0.0624, 1.999, 8) == std::vector<int>({1, 8}),
+        "a ratio beyond the capacity is cut to it");
+}
+
 // Run-time assembly, the parts that need no kernels: register partition,
 // pattern order, blocks, loop control.
 void test_jit_layout()
 {
-    const int VEC = 1, GPR = 0, ZA64 = 3;
-    auto slots = issue_jit_partition({VEC, VEC}, {2, 3});
+    const int VEC = 1, GPR = 0, ZA = 2, ZA64 = 3;
+    const IssueJitLayout arm = {8, 16, 16, 4, 8, 8, 16, 24, 8, {8, 16, 24}, {8, 8, 8}};
+    const IssueJitLayout x86 = {0, 16, 8, 4, 8, 8, 8, 0, 8, {0, 8, 12}, {8, 4, 4}};
+    auto slots = issue_jit_partition(arm, {VEC, VEC}, {2, 3});
     check(slots[1] == std::make_pair(8, 16) && slots[0] == std::make_pair(24, 8),
         "pair: the class with more instructions takes v8-v23");
-    slots = issue_jit_partition({VEC, VEC}, {3, 3});
+    slots = issue_jit_partition(arm, {VEC, VEC}, {3, 3});
     check(slots[0] == std::make_pair(8, 16), "a tie goes to the first class");
-    slots = issue_jit_partition({GPR, VEC, VEC}, {2, 1, 1});
+    slots = issue_jit_partition(arm, {GPR, VEC, VEC}, {2, 1, 1});
     check(slots[0] == std::make_pair(0, 16) && slots[1] == std::make_pair(8, 16) &&
             slots[2] == std::make_pair(24, 8),
         "triple with two vector classes splits them");
-    slots = issue_jit_partition({VEC, VEC, VEC}, {1, 1, 1});
+    slots = issue_jit_partition(arm, {VEC, VEC, VEC}, {1, 1, 1});
     check(slots[2] == std::make_pair(24, 8), "three vector classes take 8 each");
-    slots = issue_jit_partition({ZA64, VEC}, {1, 1});
+    slots = issue_jit_partition(arm, {ZA64, VEC}, {1, 1});
     check(slots[0] == std::make_pair(0, 8) && slots[1] == std::make_pair(8, 16),
         "ZA64 and one vector class keep their defaults");
+    slots = issue_jit_partition(x86, {VEC, VEC}, {1, 1});
+    check(slots[0] == std::make_pair(8, 8) && slots[1] == std::make_pair(0, 8),
+        "x86 pair: 8-15 and 0-7");
+    slots = issue_jit_partition(x86, {ZA, ZA}, {1, 1});
+    check(slots[0] == std::make_pair(0, 2) && slots[1] == std::make_pair(2, 2),
+        "two tile classes take two tiles each");
+    slots = issue_jit_partition(x86, {ZA, VEC}, {1, 32});
+    check(slots[0] == std::make_pair(0, 4) && slots[1] == std::make_pair(0, 16),
+        "AMX and a vector class keep their defaults");
 
-    // Encodings that name class and index: 0xC0II.
-    std::vector<uint32_t> enc_a(32), enc_b(32);
+    // Records "n 0 0 0 bytes": class A two bytes 0xA0 i, class B one byte.
+    std::vector<unsigned char> rec_a, rec_b;
     for (int i = 0; i < 32; ++i) {
-        enc_a[i] = 0xA000u | i;
-        enc_b[i] = 0xB000u | i;
+        rec_a.insert(rec_a.end(), {2, 0, 0, 0, 0xA0, static_cast<unsigned char>(i)});
+        rec_b.insert(rec_b.end(), {1, 0, 0, 0, static_cast<unsigned char>(0xB0 + (i & 15))});
     }
-    const std::vector<const uint32_t *> enc = {enc_a.data(), enc_b.data()};
+    const std::vector<IssueCode> enc_a = issue_jit_decode(rec_a.data());
+    const std::vector<IssueCode> enc_b = issue_jit_decode(rec_b.data());
+    check(enc_a[5] == IssueCode({0xA0, 5}) && enc_b[3] == IssueCode({0xB3}), "records decode");
+    const std::vector<const std::vector<IssueCode> *> enc = {&enc_a, &enc_b};
     const std::vector<int> counts = {2, 1};
-    const auto pair_slots = issue_jit_partition({VEC, VEC}, counts);
-    const std::vector<uint32_t> body = issue_jit_body(enc, pair_slots, counts, false);
-    check(body.size() == static_cast<size_t>(ISSUE_MIX_REPEATS(3) * 3), "body length");
-    check(body[0] == 0xA008u && body[1] == 0xB018u && body[2] == 0xA009u &&
-            body[3] == 0xA00Au,
+    const auto pair_slots = issue_jit_partition(arm, {VEC, VEC}, counts);
+    const IssueCode body = issue_jit_body(enc, pair_slots, counts, false);
+    check(body.size() == static_cast<size_t>(ISSUE_MIX_REPEATS(3) * 5), "body length");
+    check(body[0] == 0xA0 && body[1] == 8 && body[2] == 0xB0 + (24 & 15) &&
+            body[3] == 0xA0 && body[4] == 9,
         "2:1 interleaves A, B, A and each class rotates over its registers");
-    int a = 0;
-    for (uint32_t w : body) a += (w >> 12) == 0xA ? 1 : 0;
-    check(a == 2 * ISSUE_MIX_REPEATS(3), "two A per pattern");
-    const std::vector<uint32_t> blocks = issue_jit_body(enc, pair_slots, counts, true);
-    check(blocks.size() == body.size() && blocks[7] == 0xA00Fu && blocks[8] == 0xB018u,
+    const IssueCode blocks = issue_jit_body(enc, pair_slots, counts, true);
+    check(blocks.size() == body.size() && blocks[14] == 0xA0 && blocks[15] == 15 &&
+            blocks[16] == 0xB0 + (24 & 15),
         "blocks of eight A then four B");
 
-    const std::vector<uint32_t> tpl = {0x11111111u, 0xF1000421u, 0x54FFFFE1u,
-        0x22222222u, 0xD65F03C0u};
-    std::vector<uint32_t> entry, exit_words;
-    check(issue_jit_split_template(tpl.data(), tpl.size(), &entry, &exit_words) &&
-            entry.size() == 1 && exit_words.size() == 2,
+#if defined(__x86_64__) || defined(_M_X64)
+    const IssueCode tpl = {0x55, 0x48, 0xFF, 0xCE, 0x75, 0xFB, 0x5D, 0xC3};
+    IssueCode entry, exit_code;
+    check(issue_jit_split_template(tpl.data(), tpl.size(), &entry, &exit_code) &&
+            entry == IssueCode({0x55}) && exit_code == IssueCode({0x5D, 0xC3}),
+        "template split at dec/jne");
+    const IssueCode kernel = issue_jit_kernel(entry, IssueCode(4, 0x90), exit_code);
+    check(kernel[5] == 0x48 && kernel[8] == 0x75 && kernel[9] == 0xF7,
+        "jne rel8 back over the body and the dec");
+    const IssueCode far = issue_jit_kernel(entry, IssueCode(300, 0x90), exit_code);
+    check(far[304] == 0x0F && far[305] == 0x85 && far[306] == 0xCB && far[309] == 0xFF,
+        "jne rel32 for a long body");
+#else
+    const IssueCode tpl = {0x11, 0x11, 0x11, 0x11, 0x21, 0x04, 0x00, 0xF1,
+        0xE1, 0xFF, 0xFF, 0x54, 0x22, 0x22, 0x22, 0x22, 0xC0, 0x03, 0x5F, 0xD6};
+    IssueCode entry, exit_code;
+    check(issue_jit_split_template(tpl.data(), tpl.size(), &entry, &exit_code) &&
+            entry.size() == 4 && exit_code.size() == 8,
         "template split at the loop");
-    const std::vector<uint32_t> kernel =
-        issue_jit_kernel(entry, {0xD503201Fu, 0xD503201Fu}, exit_words);
-    check(kernel[4] == 0x54FFFFA1u, "b.ne back over the body and the subs");
-    std::vector<uint32_t> read;
-    check(issue_jit_read_kernel(kernel.data(), kernel.size(), &read) && read == kernel,
-        "an assembled kernel is read up to its ret");
+    const IssueCode kernel = issue_jit_kernel(entry, IssueCode(8, 0x1F), exit_code);
+    check(kernel[16] == 0xA1 && kernel[17] == 0xFF && kernel[19] == 0x54,
+        "b.ne back over the body and the subs");
+#endif
 }
 
 // Where the build can assemble at run time, a loop of NOPs runs.
@@ -203,8 +290,14 @@ void test_jit_runs()
 {
     if (!issue_jit_supported()) return;
     IssueJitArena arena;
-    const std::vector<uint32_t> nops(64, 0xD503201Fu);
-    const IssueKernelFn fn = arena.install(issue_jit_kernel({}, nops, {0xD65F03C0u}));
+#if defined(__x86_64__) || defined(_M_X64)
+    const IssueCode fn_code = issue_jit_kernel({}, IssueCode(64, 0x90), {0xC3});
+#else
+    IssueCode nops;
+    for (int i = 0; i < 64; ++i) nops.insert(nops.end(), {0x1F, 0x20, 0x03, 0xD5});
+    const IssueCode fn_code = issue_jit_kernel({}, nops, {0xC0, 0x03, 0x5F, 0xD6});
+#endif
+    const IssueKernelFn fn = arena.install(fn_code);
     check(fn != nullptr, "executable memory");
     if (fn != nullptr) fn(nullptr, 1000);
 }
@@ -215,9 +308,11 @@ int main()
 {
     test_verdicts();
     test_box_and_start();
+    test_margin_and_grid_start();
     test_feasibility();
     test_pair_replays_a_neoverse_v2();
     test_triple_against_brute_force();
+    test_coexistence();
     test_jit_layout();
     test_jit_runs();
     if (failures == 0) std::printf("issue probe analysis: all tests passed\n");

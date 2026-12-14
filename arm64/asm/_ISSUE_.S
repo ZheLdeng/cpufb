@@ -219,17 +219,10 @@
     ret
 .endm
 
-#include "issue/issue_asm.h"
-
-// ---------------------------------------------------------------------------
-// Run-time assembly of mixed kernels (common/issue/issue_jit.cpp).  For every
-// class, issue_enc_<class> holds one instruction of the class for each chain
-// index 0..31 of its bank, exactly as ISSUE_EMIT emits it in the kernels
-// above, and 0 where the bank has no register; a mixed kernel of any pattern
-// is then the words of these tables in the order the pattern and the register
-// rotation give.  issue_tpl_<mode> are kernels with an empty body: their words
-// before "subs x1, x1, #1; b.ne" are the entry, the words after it the exit.
-// ---------------------------------------------------------------------------
+// Run-time assembly (common/issue/issue_asm.h emits the tables).  Every
+// record is the four-byte header and one instruction, so the instructions
+// stay word-aligned; chain indices without a register get length 0.
+    .set ISSUE_ZA_CHAINS, 4
 
 .macro ISSUE_JIT_LABEL name
 #ifdef __APPLE__
@@ -241,40 +234,23 @@ _\name:
 #endif
 .endm
 
-.macro ISSUE_ENC_ONE cls, bank, idx
+.macro ISSUE_ENC_RECORD cls, bank, idx
     .if ((\bank == ISSUE_BANK_VEC) && ((\idx) >= 8)) || ((\bank == ISSUE_BANK_GPR) && ((\idx) < 16)) || ((\bank == ISSUE_BANK_ZA64) && ((\idx) < 8)) || ((\bank == ISSUE_BANK_ZA) && ((\idx) < 4))
+        .byte 4, 0, 0, 0
         ISSUE_EMIT \cls, \bank, \idx
     .else
-        .word 0
+        .byte 0, 0, 0, 0
     .endif
 .endm
 
-.macro ISSUE_ENC_TABLE cls
-    .p2align 2
-    ISSUE_JIT_LABEL issue_enc_\cls
-    .set issue_enc_i, 0
-    .rept 32
-        ISSUE_ENC_ONE \cls, ISSUE_BANK_\cls, issue_enc_i
-        .set issue_enc_i, issue_enc_i + 1
-    .endr
-.endm
+#include "issue/issue_asm.h"
 
-#define ISSUE_CLASS(name, instruction, unit, bank, mode, attr, feature) \
-    ISSUE_ENC_TABLE name
-#define ISSUE_PAIR(A, B, label)
-#define ISSUE_TRIPLE(A, B, C, label)
-#include "issue_classes.def"
-#undef ISSUE_CLASS
-#undef ISSUE_PAIR
-#undef ISSUE_TRIPLE
-
-    ISSUE_KERNEL_BEGIN issue_tpl_normal, ISSUE_MODE_NORMAL, 0
-    ISSUE_KERNEL_END ISSUE_MODE_NORMAL, 0
+// Empty-body kernels per mode and attribute: normal, normal with SVE set-up,
+// streaming.
+    ISSUE_JIT_TEMPLATE 0, 0
 #if defined(_SVE_) || defined(_SME_)
-    ISSUE_KERNEL_BEGIN issue_tpl_normal_sve, ISSUE_MODE_NORMAL, 1
-    ISSUE_KERNEL_END ISSUE_MODE_NORMAL, 1
+    ISSUE_JIT_TEMPLATE 0, 1
 #endif
 #ifdef _SME_
-    ISSUE_KERNEL_BEGIN issue_tpl_streaming, ISSUE_MODE_STREAMING, 1
-    ISSUE_KERNEL_END ISSUE_MODE_STREAMING, 1
+    ISSUE_JIT_TEMPLATE 1, 1
 #endif
